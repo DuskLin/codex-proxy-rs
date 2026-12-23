@@ -1,0 +1,65 @@
+name: Sync upstream
+on:
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: sync-cpr-upstream
+
+jobs:
+  sync:
+    if: github.repository == 'DuskLin/codex-proxy-rs' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      merge_sha: ${{ steps.update.outputs.merge_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          git fetch --no-tags https://github.com/zyycn/codex-proxy-rs.git refs/heads/main
+          head=$(git rev-parse FETCH_HEAD)
+          # 仅允许快进，保留意外推到 main 的提交。
+          git merge-base --is-ancestor origin/main "$head"
+          git push origin "$head:refs/heads/main"
+          if git merge-base --is-ancestor "$head" origin/custom; then
+            echo "custom 已包含上游 $head"
+            exit 0
+          fi
+          number=$(gh pr list --repo "$GITHUB_REPOSITORY" --base custom --head main --state open --json number --jq '.[0].number // empty')
+          if [[ -z "$number" ]]; then
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base custom --head main \
+              --title 'chore: sync upstream main into custom' \
+              --body '同步 zyycn/codex-proxy-rs 的 main。请在 Actions 的 Sync upstream 中检查合并结果，审核后使用合并提交保留上游历史。')
+            number=${url##*/}
+          fi
+          echo "https://github.com/$GITHUB_REPOSITORY/pull/$number" >> "$GITHUB_STEP_SUMMARY"
+          # 等待 GitHub 生成本次合并的临时提交，冲突时保留 PR。
+          for attempt in {1..12}; do
+            if git fetch --no-tags origin "refs/pull/$number/merge" &&
+               [[ $(git rev-parse FETCH_HEAD^2) == "$head" && $(git rev-parse FETCH_HEAD^1) == "$(git rev-parse origin/custom)" ]]; then
+              echo "merge_sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::未取得最新合并提交，请检查 PR #$number 是否有冲突"
+          exit 1
+
+  quality:
+    needs: sync
+    if: needs.sync.outputs.merge_sha != ''
+    uses: ./.github/workflows/_quality.yml
+    with:
+      ref: ${{ needs.sync.outputs.merge_sha }}
