@@ -5,6 +5,7 @@ mod config;
 mod diagnostics;
 mod discovery;
 mod download;
+mod dusk;
 mod error;
 mod events;
 mod installation;

@@ -36,21 +36,31 @@ module ReleasePackage
     File.write("#{release_dir}/compose.yaml", compose.sub(default_image, "${CPR_IMAGE:-#{image}:#{ENV.fetch('DOCKER_VERSION')}}"))
 
     platforms.each do |platform|
-      raise "Unsupported archive format: #{platform['archive']}" unless platform['archive'] == 'tar.gz'
       name = "#{platform.fetch('os')}-#{platform.fetch('arch')}"
-      binary = platform.fetch('binary')
-      root = "package/#{name}/#{APP_NAME}"
-      FileUtils.mkdir_p(["#{root}/web/dist", "#{root}/deploy"])
-      FileUtils.cp("dist/binaries/#{APP_NAME}-#{name}/#{binary}", "#{root}/#{binary}")
-      File.chmod(0o755, "#{root}/#{binary}")
-      FileUtils.cp_r('dist/frontend/.', "#{root}/web/dist")
-      FileUtils.cp(config, "#{root}/deploy")
-      install_manifest("#{root}/plugins/official")
-      archive = File.join(release_dir, ReleaseMetadata.archive_name(ENV.fetch('VERSION'), platform))
-      raise "Failed to create #{archive}" unless system('tar', '-czf', archive, '-C', File.dirname(root), APP_NAME)
+      archive(platform, ENV.fetch('VERSION'), "dist/binaries/#{APP_NAME}-#{name}")
     end
+    checksums(release_dir)
+  end
 
-    checksums = Dir.glob("#{release_dir}/*").sort.map { |path| "#{Digest::SHA256.file(path).hexdigest}  #{File.basename(path)}\n" }
+  # 返回归档的源目录，以便镜像直接使用相同的程序、页面和清单
+  def self.archive(platform, version, binary_dir)
+    raise "Unsupported archive format: #{platform['archive']}" unless platform['archive'] == 'tar.gz'
+    binary = platform.fetch('binary')
+    root = "package/#{platform.fetch('os')}-#{platform.fetch('arch')}/#{APP_NAME}"
+    FileUtils.mkdir_p(["#{root}/web/dist", "#{root}/deploy", 'dist/release'])
+    FileUtils.cp("#{binary_dir}/#{binary}", "#{root}/#{binary}")
+    File.chmod(0o755, "#{root}/#{binary}")
+    FileUtils.cp_r('dist/frontend/.', "#{root}/web/dist")
+    FileUtils.cp('deploy/config.example.yaml', "#{root}/deploy")
+    install_manifest("#{root}/plugins/official")
+    archive = File.join('dist/release', ReleaseMetadata.archive_name(version, platform))
+    raise "Failed to create #{archive}" unless system('tar', '-czf', archive, '-C', File.dirname(root), APP_NAME)
+    root
+  end
+
+  def self.checksums(release_dir)
+    checksums = Dir.glob("#{release_dir}/*").sort.reject { |path| File.basename(path) == 'checksums.txt' }
+                   .map { |path| "#{Digest::SHA256.file(path).hexdigest}  #{File.basename(path)}\n" }
     File.write("#{release_dir}/checksums.txt", checksums.join)
   end
 

@@ -1,0 +1,227 @@
+name: Dusk Docker release
+
+on:
+  push:
+    tags: ['dusk-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dusk-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  info:
+    if: github.repository == 'DuskLin/codex-proxy-rs' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.meta.outputs.git_sha }}
+      version: ${{ steps.meta.outputs.version }}
+      docker_version: ${{ steps.meta.outputs.docker_version }}
+      image: ${{ steps.meta.outputs.image }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+      rust: ${{ steps.meta.outputs.rust }}
+      rust_image: ${{ steps.meta.outputs.rust_image }}
+      build_time: ${{ steps.meta.outputs.build_time }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: meta
+        run: ruby .github/scripts/dusk-release.rb outputs "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+      - name: Test personal release contracts
+        run: ruby .github/scripts/tests/dusk-release.rb
+
+  quality:
+    needs: info
+    uses: ./.github/workflows/_quality.yml
+    with:
+      ref: ${{ needs.info.outputs.sha }}
+      run_frontend: false
+
+  security:
+    needs: info
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      ref: ${{ needs.info.outputs.sha }}
+
+  frontend:
+    needs: info
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.info.outputs.sha }}
+      - uses: ./.github/actions/build-frontend
+        with:
+          upload-artifact: 'true'
+
+  linux:
+    needs: [info, frontend]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.info.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 105
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+      id-token: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.info.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/build-binary
+        with:
+          rust: ${{ needs.info.outputs.rust }}
+          rust-image: ${{ needs.info.outputs.rust_image }}
+          target: ${{ matrix.target }}
+          platform: linux-${{ matrix.arch }}
+        env:
+          CPR_VERSION: ${{ needs.info.outputs.version }}
+          CPR_GIT_SHA: ${{ needs.info.outputs.sha }}
+          CPR_BUILD_TIME: ${{ needs.info.outputs.build_time }}
+          CPR_BUILD_TYPE: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: frontend-dist
+          path: dist/frontend
+      - name: Package one build for Docker and online updates
+        env:
+          VERSION: ${{ needs.info.outputs.version }}
+        run: |
+          binary="dist/binaries/linux-$ARCH/codex-proxy-rs"
+          test "$("$binary" --version)" = "$VERSION"
+          ruby .github/scripts/dusk-release.rb stage "$GITHUB_REF_NAME" "$ARCH"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: runtime-prebuilt
+          platforms: ${{ matrix.dockerPlatform }}
+          push: true
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.title=Codex Proxy RS (Dusk)
+            org.opencontainers.image.version=${{ needs.info.outputs.docker_version }}
+            org.opencontainers.image.revision=${{ needs.info.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          tags: ${{ needs.info.outputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+      - uses: ./.github/actions/verify-container
+        with:
+          image: ${{ needs.info.outputs.image }}@${{ steps.build.outputs.digest }}
+          platform: ${{ matrix.dockerPlatform }}
+          artifact-name: container-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+      - name: Record verified platform
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p dist/digests
+          echo "$DIGEST" > "dist/digests/linux-$ARCH.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dusk-linux-${{ matrix.arch }}
+          path: |
+            dist/release/*.tar.gz
+            dist/digests/*.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    needs: [info, linux, quality, security]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    concurrency:
+      group: release-publication
+      queue: max
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.info.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dusk-linux-*
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check publication order and assemble verified digests
+        id: manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ruby .github/scripts/dusk-release.rb assets "$GITHUB_REF_NAME"
+          ruby .github/scripts/dusk-publish.rb assemble >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.info.outputs.image }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/release/*
+      - name: Prepare release notes
+        env:
+          VERSION: ${{ needs.info.outputs.version }}
+          IMAGE: ${{ needs.info.outputs.image }}:${{ needs.info.outputs.docker_version }}
+        run: |
+          notes="release/dusk/$GITHUB_REF_NAME.md"
+          {
+            if test -s "$notes"; then
+              cat "$notes"
+              echo
+            fi
+            printf "管理端版本 \`%s\`\n\nDocker 镜像 \`%s\`\n\n" "$VERSION" "$IMAGE"
+            printf '[服务器迁移与镜像同步](https://github.com/%s/blob/%s/deploy/README.md#个人版发布与迁移)\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+          } > "$RUNNER_TEMP/dusk-notes.md"
+      - name: Stage all release assets
+        id: draft
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Dusk ${{ needs.info.outputs.docker_version }}
+          draft: true
+          prerelease: false
+          make_latest: 'false'
+          fail_on_unmatched_files: true
+          body_path: ${{ runner.temp }}/dusk-notes.md
+          files: dist/release/*
+      - name: Verify uploaded assets and publish Docker and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: ruby .github/scripts/dusk-publish.rb publish

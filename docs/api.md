@@ -4124,6 +4124,8 @@ Provider metadata 分别保留 `requestedServiceTier` 与 `upstreamServiceTier` 
 详情与安装接口的 `channel` 只对本次操作有效，省略时取运行通道。响应的 `policy` 包含 `channel` 和 `availableChannels`。普通实例可选 `stable`、`rc`、`beta`、`alpha`，实验实例仅可选 `exp`。
 未知枚举值返回参数错误。禁用通道、跨实验线、跨大版本、降级或同版本重装返回 `40901`。安装时同时提交已确认的 `channel` 和 `targetVersion`，服务端按[升级规则](../deploy/README.md#版本命名与升级规则)复核目标
 
+[Dusk 个人版](../deploy/README.md#个人版发布与迁移)仅返回 `stable`，候选来自个人仓库的最新公开发行。版本接口、详情、安装和重启确认使用完整程序版本（如 `3.68.1+dusk.2`）。请原样提交 `latestVersion`，镜像标签 `3.68.1-dusk.2` 和 Git 标签 `dusk-v3.68.1.2` 均不能用作 `targetVersion`。同一基础版本按个人修订号的数值比较，个人版与上游版不能相互在线安装。
+
 | 详情查询结果 | `hasUpdate` | `latestVersion` | `releaseUrl`、`notes` |
 | --- | --- | --- | --- |
 | 通道发布了可安装的更高版本 | `true` | 通道发布版本 | 该版本的 Release 信息 |

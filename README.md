@@ -29,6 +29,8 @@
 
 ## 快速开始
 
+**Dusk 个人版** 使用 `ghcr.io/dusklin/codex-proxy-rs`，管理端检查个人仓库发布的同版更新包。发布新版本、从现有 main 部署切换和同步 Compose 镜像请看[个人版发布与迁移](deploy/README.md#个人版发布与迁移)。下方安装脚本使用上游发行版。
+
 在已安装 Docker Engine、Docker Compose Plugin、curl 和 OpenSSL 的 Linux amd64/arm64 主机上运行
 
 ```bash

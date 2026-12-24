@@ -1,0 +1,6 @@
+# 叠加在原部署的 Compose 文件之后，保留现有配置、端口、数据库及数据目录
+services:
+  codex-proxy-rs:
+    image: ghcr.io/dusklin/codex-proxy-rs:${CPR_DUSK_VERSION:?请指定个人镜像版本}
+    environment:
+      CPR_UPDATE_REPOSITORY: DuskLin/codex-proxy-rs

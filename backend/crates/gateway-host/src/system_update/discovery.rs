@@ -9,10 +9,9 @@ use tokio::{
     sync::{Mutex, RwLock},
     time::{Instant, timeout},
 };
-use yaml_rust2::Yaml;
 
 use super::diagnostics::Diagnostics;
-use super::metadata::{Metadata, published_version};
+use super::metadata::{Metadata, ReleaseIndex, published_version};
 use super::release::{GitHubRelease, base_update_detail, update_target_allowed};
 use super::{OperationError, SystemUpdateConfig, conflict, upstream};
 
@@ -84,7 +83,7 @@ type ReleaseSlot = Arc<Slot<Option<Arc<GitHubRelease>>>>;
 #[derive(Default)]
 pub(super) struct ReleaseCache {
     metadata: Metadata,
-    index: Slot<Arc<Yaml>>,
+    index: Slot<Arc<ReleaseIndex>>,
     releases: Mutex<VecDeque<(Version, ReleaseSlot)>>,
 }
 
@@ -231,7 +230,7 @@ impl ReleaseCache {
 fn candidate(
     config: &SystemUpdateConfig,
     channel: Channel,
-    index: &Yaml,
+    index: &ReleaseIndex,
 ) -> Result<(SystemUpdateDetail, Version), OperationError> {
     let current = config
         .running_version()

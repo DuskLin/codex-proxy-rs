@@ -3,6 +3,7 @@
 mod channels;
 mod discovery;
 mod download;
+mod dusk;
 mod events;
 mod installation;
 mod operations;

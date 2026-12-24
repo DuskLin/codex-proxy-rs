@@ -15,7 +15,12 @@ use yaml_rust2::{
 };
 
 use super::release::{GitHubRelease, channel_accepts, channel_for_version};
-use super::{OperationError, SystemUpdateConfig, invalid, upstream};
+use super::{OperationError, SystemUpdateConfig, dusk, invalid, upstream};
+
+pub(super) enum ReleaseIndex {
+    Channels(Yaml),
+    Dusk(Version),
+}
 
 #[derive(Default)]
 pub(super) struct Metadata {
@@ -40,10 +45,25 @@ impl Metadata {
     pub(super) async fn index(
         &self,
         config: &SystemUpdateConfig,
-    ) -> Result<Arc<Yaml>, OperationError> {
+    ) -> Result<Arc<ReleaseIndex>, OperationError> {
         let repo = repository(config)?;
         let mut url =
             Url::parse(&config.github_api_base).map_err(|_| invalid("发行查询地址无效"))?;
+        if config.is_dusk() {
+            // Fork 的 main 只跟随上游。个人版只通过已公开的最新 Release 发现候选，
+            // 下载前仍走相同的精确 tag、附件和校验和检查。
+            url.set_path(&format!("/repos/{repo}/releases/latest"));
+            let bytes = self
+                .read(url.as_str(), &self.api_until, 4 * 1024 * 1024, true)
+                .await?
+                .ok_or_else(|| upstream("个人版更新仓库暂无公开发行"))?;
+            let release: GitHubRelease = serde_json::from_slice(&bytes)
+                .map_err(|error| upstream("GitHub 发行信息格式无效").with_source(error))?;
+            let version = dusk::from_tag(&release.tag_name)
+                .filter(|_| !release.draft && !release.prerelease)
+                .ok_or_else(|| upstream("最新发行不符合个人版发布规则"))?;
+            return Ok(Arc::new(ReleaseIndex::Dusk(version)));
+        }
         if url.host_str() == Some("api.github.com") {
             url = Url::parse("https://raw.githubusercontent.com").expect("固定的 GitHub raw 源");
         }
@@ -76,7 +96,7 @@ impl Metadata {
         if docs.len() != 1 || docs[0]["published"].as_hash().is_none() {
             return Err(upstream("发布索引缺少有效的 published 通道表"));
         }
-        Ok(Arc::new(docs.remove(0)))
+        Ok(Arc::new(ReleaseIndex::Channels(docs.remove(0))))
     }
 
     pub(super) async fn release(
@@ -88,7 +108,11 @@ impl Metadata {
         let mut url =
             Url::parse(&config.github_api_base).map_err(|_| invalid("发行查询地址无效"))?;
         let prerelease = !version.pre.is_empty();
-        let tag = format!("v{version}");
+        let tag = if config.is_dusk() {
+            dusk::tag(version).ok_or_else(|| invalid("个人版发行版本号无效"))?
+        } else {
+            format!("v{version}")
+        };
         url.path_segments_mut()
             .map_err(|()| invalid("发行查询地址无效"))?
             .pop_if_empty()
@@ -226,16 +250,24 @@ impl Metadata {
 
 fn repository(config: &SystemUpdateConfig) -> Result<&str, OperationError> {
     config
-        .update_repository
-        .as_deref()
+        .release_repository()
         .ok_or_else(|| invalid("未配置更新仓库"))
 }
 
 pub(super) fn published_version(
-    index: &Yaml,
+    index: &ReleaseIndex,
     current: &Version,
     channel: Channel,
 ) -> Result<Version, OperationError> {
+    let index = match index {
+        ReleaseIndex::Dusk(version) => {
+            if channel != Channel::Stable || version.major != current.major {
+                return Err(upstream("个人版仅支持同一大版本内的稳定版更新"));
+            }
+            return Ok(version.clone());
+        }
+        ReleaseIndex::Channels(yaml) => yaml,
+    };
     let line = &index["published"][current.major.to_string().as_str()];
     let node = if channel == Channel::Experimental {
         &line["exp"][format!("{}.{}.{}", current.major, current.minor, current.patch).as_str()]

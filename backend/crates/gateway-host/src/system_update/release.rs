@@ -8,7 +8,7 @@ use gateway_admin::model::system::{
 };
 use serde::Deserialize;
 
-use super::{OperationError, SystemUpdateConfig, conflict, invalid};
+use super::{OperationError, SystemUpdateConfig, conflict, dusk, invalid};
 
 pub(super) const MAX_DOWNLOAD_SIZE: u64 = 500 * 1024 * 1024;
 pub(super) const MAX_CHECKSUM_SIZE: u64 = 1024 * 1024;
@@ -49,7 +49,9 @@ impl GitHubRelease {
             "aarch64" => "arm64",
             arch => arch,
         };
-        let name = format!("{APP_BINARY_NAME}_{version}_{os}_{arch}.tar.gz");
+        // 个人版附件和镜像使用同一个可作为 Docker 标签的版本字符串
+        let asset_version = version.replace("+dusk.", "-dusk.");
+        let name = format!("{APP_BINARY_NAME}_{asset_version}_{os}_{arch}.tar.gz");
         let archive = self
             .assets
             .iter()
@@ -180,14 +182,22 @@ pub(super) fn channel_for_version(version: &semver::Version) -> Option<UpdateCha
     }
 }
 
-/// 检查更新与执行更新共用同一规则；构建元数据不构成更新
+/// 仅 Dusk 发行线以个人修订号区分同一基础版本的更新
 pub(super) fn update_target_allowed(
     current: &semver::Version,
     target: &semver::Version,
     selected: UpdateChannel,
 ) -> bool {
     use UpdateChannel::Experimental;
-    if current.major != target.major || !target.cmp_precedence(current).is_gt() {
+    if current.major != target.major {
+        return false;
+    }
+    if current.build.as_str().starts_with("dusk.") || target.build.as_str().starts_with("dusk.") {
+        return selected == UpdateChannel::Stable
+            && matches!((dusk::revision(current), dusk::revision(target)), (Some(old), Some(new))
+                if target.cmp_precedence(current).then(new.cmp(&old)).is_gt());
+    }
+    if !target.cmp_precedence(current).is_gt() {
         return false;
     }
     let (Some(current_channel), Some(target_channel)) =
@@ -274,6 +284,19 @@ fn url_host_is_loopback(url: &reqwest::Url) -> bool {
 }
 
 impl SystemUpdateConfig {
+    pub(super) fn is_dusk(&self) -> bool {
+        self.version.contains("+dusk.")
+    }
+
+    pub(super) fn release_repository(&self) -> Option<&str> {
+        // 沿用旧版 Compose 时，其环境变量仍可能指向上游镜像的仓库
+        if self.is_dusk() {
+            Some(dusk::REPOSITORY)
+        } else {
+            self.update_repository.as_deref()
+        }
+    }
+
     pub(super) fn version_channel(&self) -> Option<UpdateChannel> {
         channel_for_version(&self.running_version().ok()?)
     }
@@ -288,7 +311,17 @@ impl SystemUpdateConfig {
         if self.build_type == "experimental" && channel != UpdateChannel::Experimental {
             return Some("实验构建必须使用 exp.N 版本，无法在线更新".to_owned());
         }
-        let Some(repository) = self.update_repository.as_deref() else {
+        if self.is_dusk()
+            && self
+                .running_version()
+                .ok()
+                .as_ref()
+                .and_then(dusk::revision)
+                .is_none()
+        {
+            return Some("个人版修订号无效，请核对部署版本".to_owned());
+        }
+        let Some(repository) = self.release_repository() else {
             return Some("检查更新需要配置 CPR_UPDATE_REPOSITORY".to_owned());
         };
         if let Err(error) = validate_repository(repository) {
@@ -311,7 +344,9 @@ pub(super) fn update_policy(
     use UpdateChannel::{Alpha, Beta, Experimental, Rc, Stable};
     SystemUpdatePolicy {
         channel,
-        available_channels: if config.version_channel() == Some(Experimental) {
+        available_channels: if config.is_dusk() {
+            vec![Stable]
+        } else if config.version_channel() == Some(Experimental) {
             vec![Experimental]
         } else {
             vec![Stable, Rc, Beta, Alpha]

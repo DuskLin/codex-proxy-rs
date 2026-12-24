@@ -46,7 +46,7 @@ jobs:
           fi
           echo "https://github.com/$GITHUB_REPOSITORY/pull/$number" >> "$GITHUB_STEP_SUMMARY"
           # 等待 GitHub 生成本次合并的临时提交，冲突时保留 PR。
-          for attempt in {1..12}; do
+          for _ in {1..12}; do
             if git fetch --no-tags origin "refs/pull/$number/merge" &&
                [[ $(git rev-parse FETCH_HEAD^2) == "$head" && $(git rev-parse FETCH_HEAD^1) == "$(git rev-parse origin/custom)" ]]; then
               echo "merge_sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"

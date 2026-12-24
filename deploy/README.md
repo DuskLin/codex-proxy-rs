@@ -9,7 +9,7 @@
 | 管理账号与流量 | [运行设置](#启动后的运行设置) · [CPR 互联](#cpr-互联) · [代理](#批量维护代理) · [插件命令行](#插件命令行) · [密码轮换](#密码语义) |
 | 配置服务 | [配置归属](#配置归属) · [部署时区](#部署时区) · [小内存优化](#小内存优化) · [停止与重启](#停止与重启) |
 | 排查故障 | [启动与迁移](#启动等待与迁移冲突) · [登录与生图](#登录与生图排查) · [客户端时区](#时区与客户端环境信息) · [请求错误](#请求错误排查) · [日志](#日志与保留窗口) |
-| 更新与恢复 | [更新镜像](#更新镜像) · [在线更新](#管理端在线更新) · [数据目录](#数据目录) · [备份与恢复](#备份与恢复) |
+| 更新与恢复 | [个人版发布与迁移](#个人版发布与迁移) · [更新镜像](#更新镜像) · [在线更新](#管理端在线更新) · [数据目录](#数据目录) · [备份与恢复](#备份与恢复) |
 | 运行源码 | [开发与源码联调](../docs/development.md) · [构建镜像](#从源码构建) |
 
 部署命令在安装目录 `codex-proxy-rs/` 执行。`deploy/` 存放 Compose 文件和配置，`.runtime/` 存放持久化数据
@@ -819,6 +819,70 @@ OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通�
 
 ## 镜像升级与源码构建
 
+### 个人版发布与迁移
+
+Dusk 个人版支持 Linux amd64 和 arm64。每次发布会生成同一版本的多架构镜像、两个平台的管理端更新包、`checksums.txt`、完整部署模板和已有部署用的 `compose.custom.yaml`。首次从上游切换需要替换网关镜像，之后可以直接使用[管理端在线更新](#管理端在线更新)。
+
+#### 发布个人版
+
+在 `custom` 分支提交要发布的全部改动，包括新文件。确认 `origin` 是 `DuskLin/codex-proxy-rs`，已启用 Actions，允许工作流发布 Packages、Release 和构建证明。以下示例基于 `release/version.yaml` 的稳定版 `3.68.1`。
+
+| Git 标签 | GHCR 镜像标签及更新包版本 | 管理端和插件清单版本 |
+| --- | --- | --- |
+| `dusk-v3.68.1.1` | `3.68.1-dusk.1` | `3.68.1+dusk.1` |
+| `dusk-v3.68.1.2` | `3.68.1-dusk.2` | `3.68.1+dusk.2` |
+
+同一基础版本的修订号从 1 递增。合并上游新稳定版后可从 1 重新开始。程序版本把修订号放在构建元数据中，保留插件对稳定版宿主的兼容范围。
+
+```bash
+set -e
+tag=dusk-v3.68.1.1
+ruby .github/scripts/dusk-release.rb check "$tag"
+git push origin custom
+git tag "$tag" custom
+git push origin "refs/tags/$tag"
+```
+
+只在创建个人标签时触发 [Dusk Docker release](../.github/workflows/release-custom.yml)。工作流检查提交属于 `custom`，运行质量和安全检查，验证两个架构的镜像，核对 Release 草稿附件后发布版本镜像、`latest` 和 [GitHub Release](https://github.com/DuskLin/codex-proxy-rs/releases)。整个流程不向 `main` 写入提交。检查失败时，若源码无需改动且版本尚未公开，可在 Actions 重跑失败任务。已公开的版本不能覆盖，修复后使用新修订号。
+
+首次发布后确认服务器能拉取 `ghcr.io/dusklin/codex-proxy-rs`。可将该包设为 Public，或在服务器上使用有读取权限的账号登录 GHCR。管理端匿名读取 GitHub Release，仓库和发行附件需要公开。个人版只检查这个仓库的最新正式发行，请保留个人版为 Latest。
+
+#### 从现有 main 部署切换并同步镜像
+
+先做[升级前检查](#升级前检查)，记录原镜像版本或摘要，备份数据库、配置和持久化目录。核对部署模板差异，确认数据库与 Redis 已正常运行。使用原安装目录、Compose 项目名、环境文件和原有覆盖文件。下方使用默认路径和端口，自定义部署请沿用原来的参数，在最后追加个人版覆盖文件。切换时会短暂中断请求。
+
+在服务器的安装目录执行下列 Bash 命令，将 `tag` 换成**实际发布**的目标标签。这里下载的覆盖文件已经固定镜像版本，只改变网关镜像和更新仓库。
+
+```bash
+(
+  set -euo pipefail
+  tag=dusk-v3.68.1.1
+  url="https://github.com/DuskLin/codex-proxy-rs/releases/download/$tag"
+  tmp=$(mktemp -d deploy/.dusk.XXXXXX)
+  trap 'rm -rf "$tmp"' EXIT
+  for file in checksums.txt compose.custom.yaml; do
+    curl -fsSL "$url/$file" -o "$tmp/$file"
+  done
+  (cd "$tmp" && grep -E '^[a-f0-9]{64}  compose\.custom\.yaml$' checksums.txt | sha256sum -c -)
+  base=(docker compose -f deploy/compose.yaml)
+  "${base[@]}" -f "$tmp/compose.custom.yaml" config --quiet
+  "${base[@]}" -f "$tmp/compose.custom.yaml" pull codex-proxy-rs
+  if test -f deploy/compose.custom.yaml; then
+    cp deploy/compose.custom.yaml deploy/compose.custom.yaml.previous
+  fi
+  mv "$tmp/compose.custom.yaml" deploy/compose.custom.yaml
+  "${base[@]}" -f deploy/compose.custom.yaml up -d --no-build --no-deps --wait codex-proxy-rs
+  test "$(curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/readyz)" = 204
+  "${base[@]}" -f deploy/compose.custom.yaml exec -T codex-proxy-rs /app/bin/codex-proxy-rs --version
+)
+```
+
+登录管理端核对「系统更新」中的当前版本和更新来源。以后所有重建命令均保留 `-f deploy/compose.custom.yaml`。若直接使用源码仓库里的[覆盖模板](compose.custom.yaml)，需另行设置 `CPR_DUSK_VERSION=3.68.1-dusk.1`，Release 附件已填好该值。
+
+**管理端升级后**，程序、网页和插件清单保存在当前容器的可写层。重启同一容器会保留更新，重建容器会使用 Compose 指定的镜像。确认新版本正常后，按上面的命令改用对应的 `tag` 再同步一次，避免重建时退回旧版。无需挂载 Docker Socket。
+
+重建后旧容器里的在线回滚备份会消失。需要回退时，先核对数据库迁移兼容性，再恢复上一次的覆盖文件或原部署镜像，按相同参数只重建网关。不要删除数据目录或执行 `docker compose down -v`。数据库恢复另见[备份与恢复](#备份与恢复)。
+
 ### 升级前检查
 
 1. 阅读目标发行版的发布说明，核对[支持的升级通道](#版本命名与升级规则)。保存当前发行文件、部署配置及[数据库备份](#备份与恢复)。程序回滚只恢复二进制、Web 资源和官方插件目录，降级前须确认目标程序能读取数据库的[迁移记录](../backend/migrations/README.md#排查迁移冲突)
@@ -872,11 +936,13 @@ docker compose -f deploy/compose.yaml build codex-proxy-rs
 
 Exp 只接受相同 `X.Y.Z` 的更高实验编号。跨实验线或从 exp 转至普通发行线，先备份，再将需要的业务数据迁至独立目标库。跨大版本的部署要求见[迁移冻结规则](../backend/migrations/README.md#冻结规则)
 
-更新器读取更新仓库 `main` 分支 `release/version.yaml` 的 `published`，再按精确标签检查公开 Release 的平台包与校验文件。自定义仓库须提供这三项。检查不需要 GitHub 令牌；遇到限流可稍后重试或从[发行页](https://github.com/zyycn/codex-proxy-rs/releases)手动下载
+上游版更新器读取更新仓库 `main` 分支 `release/version.yaml` 的 `published`，再按精确标签检查公开 Release 的平台包与校验文件。检查不需要 GitHub 令牌，遇到限流可稍后重试或从[发行页](https://github.com/zyycn/codex-proxy-rs/releases)手动下载
+
+[Dusk 个人版](#个人版发布与迁移)只提供稳定通道，读取个人仓库的 Latest，再按精确个人标签检查附件。仅接受同一大版本内更高的基础版本，或相同基础版本下更高的个人修订号。上游版与个人版之间需手动换镜像。
 
 ### 管理端在线更新
 
-在线更新支持 **v3.18.1** 及以上的官方构建，目标版本须符合[升级通道规则](#版本命名与升级规则)。非官方构建显示不支持的原因。无法在线更新时，使用完整发行包或镜像[手动部署](#升级前检查)
+在线更新支持 **v3.18.1** 及以上的官方构建和 Dusk 个人发行构建，目标版本须符合[升级通道规则](#版本命名与升级规则)。无法在线更新时，使用完整发行包或镜像[手动部署](#升级前检查)
 
 1. 在「系统更新」点击「检查更新」，对照「当前版本」与「通道最新」。通道版本较低时仍显示版本号，并提示无可用更新
 2. 有可用版本时点击「下载更新」，在操作日志中查看下载、校验与安装进度
@@ -911,7 +977,7 @@ YAML 中显式配置的值优先于对应环境变量
 
 Compose 提供以下在线更新运行参数：
 
-- `CPR_UPDATE_REPOSITORY`：只接受 `owner/repository`；默认 `zyycn/codex-proxy-rs`
+- `CPR_UPDATE_REPOSITORY` 只接受 `owner/repository`。上游版默认 `zyycn/codex-proxy-rs`，个人版固定检查 `DuskLin/codex-proxy-rs`，即使旧 Compose 仍传入上游仓库
 - `CPR_GITHUB_API_BASE`：正式环境必须为 `https://api.github.com/repos`
 - `CPR_UPDATE_EXE_PATH`、`CPR_WEB_DIST_DIR`：分别指向容器内二进制和前端静态目录；
   `CPR_WEB_DIST_DIR` 同时供页面服务与更新器使用，相对路径以 `deploy/config.yaml` 所在目录为基准
