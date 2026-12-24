@@ -98,7 +98,8 @@
       "valueLabel": "リクエストの絞り込み条件"
     },
     "route": {
-      "compressionRequest": "圧縮リクエスト"
+      "compressionRequest": "圧縮リクエスト",
+      "independentRequest": "独立リクエスト"
     },
     "tokens": {
       "enterToken": "通常入力トークン",
