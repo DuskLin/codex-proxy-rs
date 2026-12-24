@@ -78,6 +78,7 @@ impl AccountHttp {
         url: &str,
         api_key: &str,
         session_id: &str,
+        zdr: bool,
         body: Bytes,
     ) -> Result<reqwest::Response, UpstreamFailure> {
         let client = http_client(self.proxy.as_ref())
@@ -85,17 +86,17 @@ impl AccountHttp {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| UpstreamFailure::not_sent())?;
-        client
+        let mut request = client
             .post(url)
             .header("user-agent", "cli")
             .bearer_auth(api_key)
             .header("content-type", "application/json")
             .header("accept", "text/event-stream, application/json")
-            .header("CommandCode-Session-Id", session_id)
-            .body(body)
-            .send()
-            .await
-            .map_err(classify_transport)
+            .header("CommandCode-Session-Id", session_id);
+        if zdr {
+            request = request.header("x-cmd-zdr", "1");
+        }
+        request.body(body).send().await.map_err(classify_transport)
     }
 }
 

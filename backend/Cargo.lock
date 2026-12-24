@@ -3444,11 +3444,14 @@ dependencies = [
  "gateway-core",
  "gateway-egress",
  "gateway-protocol",
+ "hex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

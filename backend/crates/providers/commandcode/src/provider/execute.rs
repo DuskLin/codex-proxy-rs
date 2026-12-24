@@ -5,35 +5,21 @@ use std::sync::Arc;
 use async_stream::try_stream;
 use bytes::Bytes;
 use futures::StreamExt;
-use gateway_core::account::{CredentialState, ProviderAccount};
 use gateway_core::engine::AttemptContext;
 use gateway_core::engine::provider::{ProviderRequest, ProviderStream};
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 use gateway_core::event::{ProviderEvent, ProviderResponseMetadata, ProviderResponseObservation};
 use gateway_core::operation::{GenerateRequest, Operation, ProtocolPayload};
-use gateway_core::provider_ports::{
-    ProviderLeaseAcquisition, ProviderLeaseGuard, ProviderLeaseRequest,
-    ProviderSchedulingLeaseRequest,
-};
-use gateway_core::routing::{ProviderKind, UpstreamModelId};
+use gateway_core::routing::UpstreamModelId;
 use gateway_core::upstream::{UpstreamSendState, UpstreamTransport};
 use gateway_protocol::{
     anthropic::ANTHROPIC_PROTOCOL, chat_completions::CHAT_PROTOCOL, openai::OPENAI_PROTOCOL,
 };
 use serde_json::{Value, json};
 
-use super::{CommandCodeProvider, call_metadata, provider_error};
-use crate::credential::CredentialMaterial;
-use crate::profile::{API_ORIGIN, AUTHENTICATION_KIND, PROVIDER_NAME};
-use crate::transport::{AccountHttp, ResponseDecoder, generated_session_id, resolve_session};
-
-struct SelectedRequest {
-    account: ProviderAccount,
-    api_key: String,
-    session_id: String,
-    independent: bool,
-    lease: Box<dyn ProviderLeaseGuard>,
-}
+use super::{CommandCodeProvider, call_metadata, provider_error, selection::SelectedRequest};
+use crate::profile::{API_ORIGIN, PROVIDER_NAME};
+use crate::transport::{AccountHttp, ResponseDecoder};
 
 pub(crate) async fn execute(
     provider: Arc<CommandCodeProvider>,
@@ -47,8 +33,12 @@ pub(crate) async fn execute(
         .ok_or_else(|| provider_error(ProviderErrorKind::InvalidRequest))?;
     let kind = request.candidate().provider().clone();
     let operation = request.operation().clone();
-    let selected = select(&provider, &operation, &model, &kind, &context).await?;
+    let selected = provider.select(&operation, &model, &kind, &context).await?;
     let account_id = selected.account.id().clone();
+    let feedback = context
+        .account_eligibility()
+        .allows_account_state_mutation(selected.account.enabled())
+        .then(|| Arc::clone(&provider.cooldowns));
     let started = context.timing_started_at();
     let requested = context.request_started_at();
     let pricing = context
@@ -67,142 +57,13 @@ pub(crate) async fn execute(
                     let Operation::Generate(generate) = operation else {
                         return Err(provider_error(ProviderErrorKind::Unsupported));
                     };
-                    stream_generate(generate, model, selected, started, requested, pricing)
+                    stream_generate(
+                        generate, model, selected, started, requested, pricing, feedback,
+                    )
                 })
             }),
         )
         .await
-}
-
-async fn select(
-    provider: &CommandCodeProvider,
-    operation: &Operation,
-    model: &UpstreamModelId,
-    kind: &ProviderKind,
-    context: &AttemptContext,
-) -> Result<SelectedRequest, ProviderError> {
-    let Operation::Generate(generate) = operation else {
-        return Err(provider_error(ProviderErrorKind::Unsupported));
-    };
-    let inbound = request_session(generate);
-    let accounts = provider
-        .accounts
-        .list_for_provider(kind, context.is_diagnostic_required_account())
-        .await
-        .map_err(|_| provider_error(ProviderErrorKind::ProviderInfrastructureUnavailable))?;
-    let mut eligible = Vec::new();
-    let mut blocked_by_session = false;
-    for account in accounts {
-        if !account_matches(&account, model, context) {
-            continue;
-        }
-        let current = provider
-            .accounts
-            .load_current_credential(account.id())
-            .await
-            .map_err(|_| provider_error(ProviderErrorKind::ProviderInfrastructureUnavailable))?;
-        let Ok(material) = CredentialMaterial::decode(&current.credential) else {
-            continue;
-        };
-        if inbound.is_none()
-            && !context.is_diagnostic_required_account()
-            && !material.allow_independent_requests
-        {
-            blocked_by_session = true;
-            continue;
-        }
-        eligible.push((current.account, material));
-    }
-    if eligible.is_empty() {
-        let kind = if blocked_by_session {
-            ProviderErrorKind::SessionPolicyRestricted
-        } else {
-            ProviderErrorKind::NoEligibleAccount
-        };
-        return Err(provider_error(kind));
-    }
-    for (account, material) in eligible {
-        let lease = ProviderSchedulingLeaseRequest::new(
-            account.provider().clone(),
-            account.id().clone(),
-            account.revision(),
-            account.effective_concurrency(
-                context
-                    .account_selection_policy()
-                    .max_concurrent_per_account(),
-            ),
-            context.deadline(),
-        )
-        .with_cancellation(context.cancellation().clone());
-        match provider
-            .leases
-            .try_acquire(ProviderLeaseRequest::Scheduling(lease))
-            .await
-        {
-            Ok(ProviderLeaseAcquisition::Acquired(lease)) => {
-                let independent = inbound.is_none() && !context.is_diagnostic_required_account();
-                let session_id = inbound
-                    .clone()
-                    .unwrap_or_else(|| generated_session_id(context.request_id().as_str()));
-                return Ok(SelectedRequest {
-                    account,
-                    api_key: material.api_key,
-                    session_id,
-                    independent,
-                    lease,
-                });
-            }
-            Ok(ProviderLeaseAcquisition::Busy { .. }) => continue,
-            Err(_) => {
-                return Err(provider_error(
-                    ProviderErrorKind::ProviderInfrastructureUnavailable,
-                ));
-            }
-        }
-    }
-    Err(provider_error(
-        ProviderErrorKind::AccountCapacityUnavailable,
-    ))
-}
-
-fn account_matches(
-    account: &ProviderAccount,
-    model: &UpstreamModelId,
-    context: &AttemptContext,
-) -> bool {
-    if account.authentication_kind() != AUTHENTICATION_KIND {
-        return false;
-    }
-    if let Some(required) = context.required_account()
-        && required != account.id()
-    {
-        return false;
-    }
-    if context.excluded_accounts().contains(account.id()) {
-        return false;
-    }
-    if !context.is_diagnostic_required_account() {
-        if context.excludes_proxy(account.outbound_proxy()) {
-            return false;
-        }
-        if !account.enabled() || account.credential_state() != CredentialState::Ready {
-            return false;
-        }
-        if !account.model_access().allows(model.as_str()) {
-            return false;
-        }
-        if let Some(scope) = context.account_scope()
-            && (!scope.allows(account.id()) || !scope.allows_model(account.id(), model.as_str()))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn request_session(generate: &GenerateRequest) -> Option<String> {
-    let payload = generate.protocol_payload();
-    resolve_session(payload.body(), payload.context())
 }
 
 fn stream_generate(
@@ -212,6 +73,7 @@ fn stream_generate(
     started: std::time::Instant,
     requested: std::time::SystemTime,
     pricing: Option<gateway_core::metering::ModelPriceOverride>,
+    feedback: Option<Arc<dyn gateway_core::provider_ports::ProviderCooldownPort>>,
 ) -> Result<ProviderStream, ProviderError> {
     let payload = generate.protocol_payload();
     let protocol = payload.protocol().to_owned();
@@ -226,7 +88,8 @@ fn stream_generate(
         .unwrap_or(false);
     let transport = UpstreamTransport::new(if streaming { "http_sse" } else { "http" })
         .map_err(|_| provider_error(ProviderErrorKind::ProviderInfrastructureUnavailable))?;
-    let metadata = call_metadata(&selected.account, &model, transport.clone());
+    let metadata = call_metadata(&selected.account, &model, transport.clone())
+        .with_selection_observation(selected.observation);
     let http = AccountHttp::new(selected.account.outbound_proxy().cloned());
     let url = upstream_url(&protocol);
     let mut observation = ProviderResponseObservation::new(transport);
@@ -238,12 +101,16 @@ fn stream_generate(
             observation = observation.with_provider_metadata(metadata);
             yield ProviderEvent::observation(observation.clone());
         }
-        let response = http.open_stream(&url, &selected.api_key, &selected.session_id, body)
+        let response = http.open_stream(&url, &selected.api_key, &selected.session_id, selected.zdr, body)
             .await.map_err(|error| ProviderError::new(error.kind, error.send_state))?;
         observation = observation.with_status_code(response.status().as_u16());
         yield ProviderEvent::observation(observation.clone());
         if !response.status().is_success() {
-            Err(failed_upstream(response).await)?;
+            let error=failed_upstream(response).await;
+            if let Some(cooldowns)=feedback {
+                super::feedback::record_limit(cooldowns.as_ref(),&selected.account,&model,&error).await;
+            }
+            Err(error)?;
             return;
         }
         let decoder = ResponseDecoder::new(&protocol, model.as_str(), started, requested, pricing, observation);
@@ -291,6 +158,17 @@ fn request_body(
 
 async fn failed_upstream(response: reqwest::Response) -> ProviderError {
     let status = response.status();
+    let retry_header = response.headers().get(reqwest::header::RETRY_AFTER);
+    let retry_after = retry_header
+        .and_then(|header| header.to_str().ok())
+        .and_then(gateway_protocol::http::parse_retry_after_seconds);
+    let mut headers = Vec::new();
+    if let Some(header) = retry_header.filter(|_| retry_after.is_some()) {
+        headers.push(gateway_core::event::ProviderResponseHeader::new(
+            "retry-after",
+            Bytes::copy_from_slice(header.as_bytes()),
+        ));
+    }
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -300,9 +178,15 @@ async fn failed_upstream(response: reqwest::Response) -> ProviderError {
     let failure = crate::transport::UpstreamFailure::status(status, &bytes);
     let mut error =
         ProviderError::new(failure.kind, UpstreamSendState::Sent).with_status(status.as_u16());
+    if let Some(seconds) = retry_after {
+        error = error.with_retry_after(std::time::Duration::from_secs(seconds));
+    }
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         let code = pointer_text(&value, "/error/code");
+        if status.as_u16() == 422 && code.as_deref() == Some("cmd_zdr_no_providers") {
+            error = error.with_retry_prohibited();
+        }
         let error_type = pointer_text(&value, "/error/type");
         let message = pointer_text(&value, "/error/message");
         error = error
@@ -324,7 +208,8 @@ async fn failed_upstream(response: reqwest::Response) -> ProviderError {
             status.as_u16(),
             content_type.map(String::into_bytes),
             bytes,
-        ),
+        )
+        .with_headers(headers),
     )
 }
 

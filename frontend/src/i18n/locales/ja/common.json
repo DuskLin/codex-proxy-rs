@@ -121,6 +121,7 @@
       "createdAt": "作成日時",
       "baseUrl": "ベース URL",
       "apiKey": "API キー",
+      "subscriptionKey": "サブスクリプションキー",
       "build": "ビルド"
     },
     "language": "表示言語",

@@ -2123,7 +2123,7 @@ GOAT、Pro、Pro v1、Max、Ultra 和 Teams Pro 的基础额度分别为 70、30
 总额度取基础额度和月余额中的较大值，再加上附加余额。已用金额等于总额度减去月余额和附加余额。
 订阅状态为 `active` 或已保存观测缺少状态时可计算总额度，缺少套餐基准或月余额时不展示该窗口
 
-网关将会话标识放入出站的 `CommandCode-Session-Id` 请求头。同一对话应复用同一个值，新对话应更换。
+同一对话应复用同一个会话标识，新对话应更换。网关按 Client Key、实际订阅账号和入站会话标识派生稳定的 `CommandCode-Session-Id`。同一账号上切换模型或协议仍得到相同的出站值，换号或更换 Client Key 后出站值随之改变。此映射只作用于请求头，正文中的缓存键和会话字段按原协议转发。
 会话标识接受 1 到 256 个可打印 ASCII 字符。网关跳过空白、`null` 和 `undefined`，优先读取 `CommandCode-Session-Id`。
 其他可识别的来源见下表。
 
@@ -2138,8 +2138,16 @@ GOAT、Pro、Pro v1、Max、Ultra 和 Teams Pro 的基础额度分别为 70、30
 | Grok Build | `x-grok-session-id` |
 | Goose | `agent-session-id` |
 
-普通用户标识和 `x-client-request-id` 不作为会话。没有有效会话的请求只会分配给允许独立请求的账号，
+带会话标识的请求遵循[账号亲和与换号](#账号亲和与换号)设置。普通用户标识和 `x-client-request-id` 不作为会话。没有有效会话的请求只会分配给允许独立请求的账号，
 网关为这次逻辑请求生成稳定的会话标识。连接测试自行携带测试会话，不依赖该开关
+
+三个生成接口均支持显式发送 `x-cmd-zdr: 1`，网关向 Command Code 传递相同的零留存要求。上游返回 `422 cmd_zdr_no_providers` 时原样交付错误并终止重试。可用模型、工具限制和计价见 [Command Code 零留存说明](https://commandcode.ai/docs/provider#zero-data-retention-zdr)
+
+上游返回 429 或明确拒绝额度请求后，当前订阅账号的目标模型进入冷却。按 `Retry-After` 秒数或 HTTP 日期计时，缺失或无效时采用 120 秒，最长 24 小时，零秒立即恢复。其他模型继续按自身资格调度。平台过载和一般权限错误不触发此冷却
+
+账号调度使用已保存的 5 小时、周和月额度。滚动窗口明确标为耗尽或月余额用完时，账号暂停到所有限制解除。缺少重置时间的限制在本次观测后最多生效 5 分钟。提前刷新确认恢复后可重新选号。开启[自动使用点数](#额度点数)且有可用额外点数时允许继续请求。网关按最近一次观测判断，上游实际用量和扣费以 [Command Code 额度规则](https://commandcode.ai/docs/resources/pricing-limits) 为准
+
+智能调度按有效窗口中最低的剩余比例评分。额度重置调度分别使用各窗口的剩余比例和重置时间，过期读数不再参与排序
 
 #### 批量导入 AT 与 RT
 
@@ -3108,13 +3116,15 @@ Guardian 以 `subagent_kind` 或 `client_metadata.x-openai-subagent` 值 `guardi
 
 ### 账号亲和与换号
 
-`accountAffinity` 是通用账号亲和设置，作用于 OpenAI、xAI 和 Antigravity，默认 `strict`（严格）
+`accountAffinity` 是通用账号亲和设置，作用于 OpenAI、xAI、Antigravity 和 Command Code，默认 `strict`（严格）
 各 Provider 负责识别会话、投影账号资格和遵守原生续接约束，模式与 `sessionAffinityTtlHours` 随请求冻结
 
 - `preferred` 优先主账号，容量不足可临时分流并保留仍可用的主绑定
 - `strict` 优先同一账号，启用账号排队时等待繁忙的绑定账号，关闭排队或绑定账号不可用时，按迁移和换号设置决定是否重新绑定
 
 Antigravity [原生生成](#antigravity-客户端原生生成)可从会话头或正文取得会话标识。Chat 只使用 `X-Http-Session-Id` 或其次的 `X-Session-Id`，发给 Google 的 `sessionId` 从该绑定键派生。两种生成入口按 Client Key、模型及入站协议隔离；无有效会话标识或执行计数时不建立绑定。允许迁移时按调度策略重选，凭据、额度、模型目录和权限仍由 Antigravity 检查
+
+Command Code 按 Client Key、入站协议和[会话标识](#command-code-订阅账号)绑定订阅账号。同一协议下更换模型时，原账号有资格就继续参与亲和选号。仅从 `prompt_cache_key` 取得标识时按优先模式处理，繁忙时可临时分流，账号失效时允许重选。独立请求和连接测试不建立会话绑定
 
 xAI 按 Client Key 和模型隔离绑定，依次使用 `prompt_cache_key`、`x-grok-session-id`、`x-grok-conv-id` 识别显式会话。只匹配到对话开头时，原账号失效后可以重选
 选号使用共享的版本绑定、TTL 和模式。上游 session ID 与原生响应续接由 xAI Provider 管理，完整历史由客户端提交

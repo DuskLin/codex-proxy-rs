@@ -539,6 +539,8 @@ Provider 提供有时效的额度窗口及健康反馈，Core 综合当前并发
 
 OpenAI 解释根线程、后代及 Images 轮次关系。严格亲和下后代跟随主账号，繁忙时可等待。若主账号缺少原生 Images 资格，可从授权池借用合格账号并按版本续期原绑定。轮次记录只保存不透明会话键与调度权限，未知轮次不推测归属。Messages 的显式会话身份使用独立命名空间。对话内容派生的亲和不建立原生续接归属。绑定读取失败是否可按普通调度继续，依亲和来源和严格模式而定
 
+Command Code 与 Antigravity 共用 [Core 账号准入流程](../backend/crates/gateway-core/src/engine/account_admission.rs)。Provider 负责构建候选和取得租约后的凭据复核。Core 负责选号、排队与原子提交。Command Code 按 Client Key 和入站协议隔离会话，独立请求生成的上游标识不参与绑定。选号后按 Client Key、实际账号和会话标识派生出站 ID。Command Code 将额度快照投影为账号访问状态和各窗口调度信号，按凭据版本读取共享账号冷却和目标模型冷却。限流记录仅影响当前账号的目标模型
+
 Antigravity 按 GenAI 或 Chat 的显式会话身份、Key 与模型隔离绑定。xAI 从自己的请求身份派生模型级亲和键。Provider 分别决定如何识别明确换号并处理上游身份，Core 对所有路径复核当前获准范围。模式行为见[账号亲和与换号](api.md#账号亲和与换号)，客户端重放合同见[额度耗尽与续写](api.md#额度耗尽与续写)
 
 ### 并发等待

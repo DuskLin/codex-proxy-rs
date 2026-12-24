@@ -1,4 +1,4 @@
-//! 将官方额度响应投影为管理端额度窗口
+//! 将官方额度响应投影为管理端窗口、账号可用性和调度信号
 
 use chrono::{DateTime, TimeZone, Utc};
 use gateway_admin::model::{
@@ -8,7 +8,11 @@ use gateway_admin::model::{
     },
     upstream_info::{UpstreamQuotaAmount, UpstreamQuotaWindow},
 };
+use gateway_core::account::{
+    AccountQuotaResetWindow, AccountQuotaSignals, QuotaEvidence, QuotaResetPeriod, QuotaState,
+};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaSnapshot {
@@ -61,6 +65,114 @@ pub fn snapshot_from_upstream(credits: &Value, subscription: Option<&Value>) -> 
     }
 }
 
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+impl QuotaSnapshot {
+    fn monthly_exhausted(&self) -> bool {
+        self.monthly_remaining
+            .as_deref()
+            .and_then(FixedDecimal::parse)
+            .is_some_and(|v| !v.is_positive())
+    }
+
+    /// 多个限制同时生效时，等待最后一个限制解除，缺少重置时间时只拦到下一次复查
+    #[must_use]
+    pub fn access_state(&self, observed: SystemTime, use_credits: bool) -> QuotaState {
+        let mut blocked_until = None;
+        let mut reset_at = None;
+        let mut block = |reset: Option<DateTime<Utc>>| {
+            let reset = reset.map(SystemTime::from);
+            let until = reset.unwrap_or(observed + REFRESH_INTERVAL);
+            if until > observed && blocked_until.is_none_or(|previous| until > previous) {
+                blocked_until = Some(until);
+                reset_at = reset;
+            }
+        };
+        if self.limited {
+            for window in [&self.five_hour, &self.weekly].into_iter().flatten() {
+                if window.exceeded {
+                    block(window.reset_at);
+                }
+            }
+        }
+        if self.monthly_exhausted() {
+            block(self.period_end);
+        }
+        if blocked_until.is_none() {
+            if self.monthly_remaining.is_none() && self.five_hour.is_none() && self.weekly.is_none()
+            {
+                return QuotaState::observed_unknown(observed);
+            }
+            return QuotaState::allowed(observed);
+        }
+        let state = if use_credits && self.extra_credits.as_deref().is_some_and(decimal_positive) {
+            QuotaState::credits_only(observed, reset_at)
+        } else {
+            QuotaState::exhausted(QuotaEvidence::AccountLimitReached, observed, reset_at)
+        };
+        state.with_exhaustion_deadline(blocked_until)
+    }
+
+    /// 每个窗口使用自己的剩余基点，智能调度按最紧张的有效窗口评分
+    #[must_use]
+    pub fn scheduling_signals(
+        &self,
+        observed: SystemTime,
+        now: SystemTime,
+    ) -> Option<AccountQuotaSignals> {
+        if observed > now {
+            return None;
+        }
+        let mut windows = Vec::new();
+        let mut remaining = None;
+        let mut next_reset = None;
+        let mut add = |period, reset: Option<DateTime<Utc>>, used: Option<f64>| {
+            let reset = reset.map(SystemTime::from);
+            if reset.unwrap_or(observed + REFRESH_INTERVAL) <= now {
+                return;
+            }
+            let rank = used.map(|percent| ((100.0 - percent) * 100.0).round() as u64);
+            if let Some(rank) = rank {
+                remaining = Some(remaining.map_or(rank, |previous: u64| previous.min(rank)));
+            }
+            if let Some(reset_at) = reset {
+                next_reset = Some(
+                    next_reset.map_or(reset_at, |previous: SystemTime| previous.min(reset_at)),
+                );
+                windows.push(AccountQuotaResetWindow {
+                    period,
+                    reset_at,
+                    remaining_rank: rank,
+                });
+            }
+        };
+        if self.limited {
+            for (period, window) in [
+                (QuotaResetPeriod::FiveHour, &self.five_hour),
+                (QuotaResetPeriod::Weekly, &self.weekly),
+            ] {
+                if let Some(window) = window {
+                    let used = if window.exceeded {
+                        Some(100.0)
+                    } else {
+                        percent(&window.used, &window.cap)
+                    };
+                    add(period, window.reset_at, used);
+                }
+            }
+        }
+        if let Some(monthly) = total_window(self, observed.into()) {
+            add(
+                QuotaResetPeriod::Monthly,
+                monthly.reset_at,
+                monthly.used_percent,
+            );
+        }
+        (remaining.is_some() || next_reset.is_some())
+            .then(|| AccountQuotaSignals::new(next_reset, remaining).with_reset_windows(windows))
+    }
+}
+
 pub fn project_quota(snapshot: &QuotaSnapshot, observed_at: DateTime<Utc>) -> ProviderQuota {
     let mut windows = Vec::new();
     if let Some(window) = &snapshot.five_hour {
@@ -104,10 +216,11 @@ pub fn project_quota(snapshot: &QuotaSnapshot, observed_at: DateTime<Utc>) -> Pr
             unlimited: false,
             balance: Some(extra),
         }),
-        limit_reached: snapshot
-            .five_hour
-            .as_ref()
-            .is_some_and(|window| window.exceeded)
+        limit_reached: snapshot.monthly_exhausted()
+            || snapshot
+                .five_hour
+                .as_ref()
+                .is_some_and(|window| window.exceeded)
             || snapshot
                 .weekly
                 .as_ref()
@@ -249,7 +362,7 @@ fn total_window(
         window_seconds: None,
         used_percent: used.percent_of(total),
         reset_at: snapshot.period_end,
-        limit_reached: false,
+        limit_reached: !remaining.is_positive(),
         local_usage: None,
         provider_data: None,
     })

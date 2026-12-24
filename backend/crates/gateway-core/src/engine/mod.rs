@@ -1,5 +1,6 @@
 //! 模型请求生命周期、单行持久化 port 与 commit/send/cancellation 边界
 
+pub mod account_admission;
 mod account_protection;
 pub mod admission;
 pub mod authentication;
