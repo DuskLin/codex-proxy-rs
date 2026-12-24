@@ -1,7 +1,7 @@
 //! 冻结账号事实后返回惰性出站流，等待 Core 完成范围检查再发送
 
 use super::AntigravityProvider;
-use crate::transport::unsent;
+use crate::transport::{UpstreamResponse, unsent};
 use futures::StreamExt;
 use gateway_core::{
     account::AccountEligibilityPolicy,
@@ -19,7 +19,7 @@ use gateway_protocol::{chat_completions::CHAT_PROTOCOL, genai::GENAI_PROTOCOL};
 use std::{sync::Arc, time::Instant};
 
 enum Resource {
-    AiCode(crate::transport::AiCodeClient),
+    OAuth(crate::transport::OAuthClient),
     GenAi(crate::transport::GenAiClient),
 }
 
@@ -79,6 +79,22 @@ impl AntigravityProvider {
         )
         .with_credential_revision(selected.account.revision())
         .with_selection_observation(selection)
+        .with_default_reasoning_effort(selected.reasoning_effort.filter(|_| {
+            let Operation::Generate(generate) = request.operation() else {
+                return false;
+            };
+            let body = generate.protocol_payload().body();
+            // 自定义思考配置（包括只给 budget）不再继承体验的默认档位
+            !["generationConfig", "generation_config"]
+                .into_iter()
+                .any(|key| {
+                    body.get(key).is_some_and(|config| {
+                        config.get("thinkingConfig").is_some()
+                            || config.get("thinking_config").is_some()
+                    })
+                })
+                && !native_api
+        }))
         .with_account_snapshot(Some(selected.snapshot));
         let cancellation = ctx.cancellation().clone();
         let deadline = ctx.deadline();
@@ -111,7 +127,7 @@ impl AntigravityProvider {
                 } else {
                     let session = affinity.as_ref().filter(|_| !native_api);
                     let replay = session.filter(|_| operation.protocol() == CHAT_PROTOCOL && model.as_str().starts_with("gemini-") && !search)
-                        .map(|session| super::chat_replay::Replay::new(feedback.replay.clone(), session, &selected.account, feedback.origin.as_str()));
+                        .and_then(|session| selected.route.as_ref().map(|route| super::chat_replay::Replay::new(feedback.replay.clone(), session, &selected.account, &route.replay_scope(feedback.origin.as_str()))));
                     let (operation, translator) = super::chat::prepare(operation, &terminal_context, session, replay)?;
                     (operation, translator, None)
                 };
@@ -120,7 +136,7 @@ impl AntigravityProvider {
                 );
                 let resource = match &selected.material {
                     crate::credential::Authentication::OAuth(_) => {
-                        Resource::AiCode(feedback.clients.client(&feedback.origin, &selected.account, &profile, &headers)?)
+                        Resource::OAuth(feedback.clients.client(&feedback.origin, &selected.account, &profile, &headers)?)
                     }
                     crate::credential::Authentication::ApiKey(material) => Resource::GenAi(
                         feedback.clients.genai(material.base_url.clone(), &selected.account, &headers)?,
@@ -167,21 +183,22 @@ impl AntigravityProvider {
                             let resource = match &resource {
                                 Resource::GenAi(resource) => {
                                     let action = if counted { "countTokens" } else if stream { "streamGenerateContent" } else { "generateContent" };
-                                    return resource.execute(model.as_str(), token, &body, action, &headers).await;
+                                    return resource.execute(model.as_str(), token, &body, action, &headers).await.map(if counted { UpstreamResponse::Count } else { UpstreamResponse::Native });
                                 }
-                                Resource::AiCode(resource) => resource,
+                                Resource::OAuth(resource) => resource,
+                            };
+                            let discovered;
+                            let route = match selected.route.as_ref() {
+                                Some(route) => route,
+                                None => {
+                                    // 连接测试允许没有目录的账号，只在实际出站后做发现
+                                    discovered = resource.discover(token, false).await?.route;
+                                    &discovered
+                                }
                             };
                             if counted {
-                                return resource.count_tokens(token, &body, &headers).await;
+                                return resource.count_tokens(route, token, &body, &headers).await.map(UpstreamResponse::Count);
                             }
-                            let license;
-                            let user_tier = match selected.account.plan_type().filter(|tier| !tier.trim().is_empty()) {
-                                Some(tier) => tier,
-                                None => {
-                                    license = resource.license(token).await?;
-                                    &license.user_tier
-                                }
-                            };
                             let mode = if search {
                                 crate::transport::GenerateMode::WebSearch
                             } else if translated_chat {
@@ -189,7 +206,9 @@ impl AntigravityProvider {
                             } else {
                                 crate::transport::GenerateMode::from(stream)
                             };
-                            resource.generate(user_tier, model.as_str(), token, &body, mode, &headers).await
+                            resource.generate(route, selected.account.plan_type(), crate::transport::Generation {
+                                model: model.as_str(), token, body: &body, mode, headers: &headers,
+                            }).await
                         } => response,
                     };
                     let response = match response {
@@ -200,25 +219,27 @@ impl AntigravityProvider {
                             stream, model: model.clone(), deadline, cancel: cancellation,
                             token: selected.material.into_token(), pricing, started_at,
                         };
-                    let mut events: gateway_core::engine::provider::EventStream = if counted {
-                        Box::pin(crate::transport::count_events(response, context))
-                    } else {
-                        Box::pin(crate::transport::genai_events(response, context))
-                    };
+                    let mut events = response.events(context);
+                    let mut pending_credit = None;
                     while let Some(event) = events.next().await {
-                        let event = match event {
-                            Ok(event) => event,
-                            Err(error) => Err(record_failure(error).await)?,
-                        };
-                        if records_account_feedback && !native_api
-                            && let Some(credit) = crate::transport::account::remaining_credit(&event)
+                        if let Ok(event) = &event
+                            && records_account_feedback && !native_api
+                            && let Some(credit) = crate::transport::account::remaining_credit(event)
                         {
-                            // 余额记录失败不改变已经成功的生成；请求开始时间隔离迟到响应
+                            pending_credit = Some(credit);
+                        }
+                        let terminal = event.as_ref().map_or(true, |event| event.canonical_facts().iter().any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_))));
+                        if terminal && let Some(credit) = pending_credit.take() {
+                            // 正文立即交付，只在终态前合并一次余额写入，不创建脱离请求的任务
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_millis(100),
                                 feedback.quota.record_credit(&selected.account, &credit, quota_started_at),
                             ).await;
                         }
+                        let event = match event {
+                            Ok(event) => event,
+                            Err(error) => Err(record_failure(error).await)?,
+                        };
                         yield event;
                     }
                 };

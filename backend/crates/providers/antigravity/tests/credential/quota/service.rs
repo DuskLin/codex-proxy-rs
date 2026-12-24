@@ -22,11 +22,180 @@ async fn upstream(server: &MockServer, remaining: serde_json::Value, delay: Dura
 }
 
 #[tokio::test]
+async fn concurrent_refreshes_share_queries_and_reuse_confirmed_catalog() {
+    let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
+    upstream(&server, json!(0.5), Duration::from_millis(100)).await;
+    let f = Fixture::new(&server.uri());
+    let id = f
+        .store
+        .primary()
+        .loaded
+        .lock()
+        .unwrap()
+        .account
+        .id()
+        .clone();
+    for result in futures::future::join_all((0..8).map(|_| f.quota.refresh(&id))).await {
+        result.unwrap();
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    f.quota.refresh(&id).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/v1alpha:fetchConfig")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.quota.read(&id).await.unwrap().plan_type.as_deref(),
+        Some("g1-pro-tier")
+    );
+}
+
+#[tokio::test]
+async fn cancelling_refresh_owner_allows_waiter_to_finish() {
+    let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
+    upstream(&server, json!(0.5), Duration::from_millis(150)).await;
+    let f = Fixture::new(&server.uri());
+    let id = f
+        .store
+        .primary()
+        .loaded
+        .lock()
+        .unwrap()
+        .account
+        .id()
+        .clone();
+    let run = || {
+        let quota = f.quota.clone();
+        let id = id.clone();
+        tokio::spawn(async move { quota.refresh(&id).await })
+    };
+    let owner = run();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.url.path() == "/v1alpha:fetchQuotaStatus")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let waiter = run();
+    tokio::task::yield_now().await;
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(3), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!f.quota.read(&id).await.unwrap().windows.is_empty());
+}
+
+#[tokio::test]
+async fn rate_limited_account_does_not_block_other_accounts_and_respects_retry_after() {
+    let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
+    upstream(&server, json!(0.5), Duration::ZERO).await;
+    Mock::given(path("/v1alpha:fetchLicenses"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer fixture-access",
+        ))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1200"))
+        .with_priority(1)
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let f = Fixture::with_two_accounts(&server.uri());
+    let id = f
+        .store
+        .primary()
+        .loaded
+        .lock()
+        .unwrap()
+        .account
+        .id()
+        .clone();
+    f.quota.reconcile(&CancellationToken::new()).await.unwrap();
+    assert!(f.store.primary().quota.lock().unwrap().is_none());
+    assert!(
+        !f.quota
+            .read(&gateway_core::account::ProviderAccountId::new("acct_standby").unwrap())
+            .await
+            .unwrap()
+            .windows
+            .is_empty()
+    );
+    let count = server.received_requests().await.unwrap().len();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1199)).await;
+    tokio::time::resume();
+    assert!(f.quota.refresh(&id).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), count);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    f.quota.refresh(&id).await.unwrap();
+    assert!(!f.quota.read(&id).await.unwrap().windows.is_empty());
+}
+
+#[tokio::test]
+async fn configuration_failure_preserves_successful_quota_and_can_recover() {
+    let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
+    upstream(&server, json!(0.5), Duration::ZERO).await;
+    Mock::given(path("/v1alpha:fetchConfig"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .expect(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let f = Fixture::new(&server.uri());
+    let id = f
+        .store
+        .primary()
+        .loaded
+        .lock()
+        .unwrap()
+        .account
+        .id()
+        .clone();
+    f.quota.refresh(&id).await.unwrap();
+    let quota = f.quota.read(&id).await.unwrap();
+    assert_eq!(quota.plan_type.as_deref(), Some("g1-pro-tier"));
+    assert!(!quota.windows.is_empty());
+    assert!(f.catalog.catalogs().await.unwrap().is_empty());
+    f.catalog
+        .account_models(&id, CatalogQuery::Refresh)
+        .await
+        .unwrap();
+    assert!(!f.catalog.catalogs().await.unwrap().is_empty());
+    assert_eq!(
+        f.quota.read(&id).await.unwrap().observed_at,
+        quota.observed_at
+    );
+}
+
+#[tokio::test]
 async fn windows_attribute_native_providers_and_experience_aliases_without_parsing_names() {
     use gateway_admin::model::provider_credentials::QuotaLocalUsageAttribution::{
         Models, Unavailable,
     };
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     Mock::given(path("/v1alpha:fetchLicenses"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
             json!({"licenses":[{"userTier":"g1-pro-tier","tierDisplayName":"Google AI Pro"}]}),
@@ -143,6 +312,7 @@ async fn real_quota_rejection_blocks_siblings_and_all_groups_exhaust_the_account
         account::QuotaAccessState, engine::provider::Provider, error::ProviderErrorKind,
     };
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     two_groups(&server, Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     f.store
@@ -243,12 +413,13 @@ async fn real_quota_rejection_blocks_siblings_and_all_groups_exhaust_the_account
             .iter()
             .all(|w| w.used_percent.is_some_and(|v| (v - 20.0).abs() < 0.01))
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
 }
 
 #[tokio::test]
 async fn an_exhausted_window_blocks_its_group_until_every_empty_window_resets() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     two_groups(&server, Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
@@ -292,6 +463,7 @@ async fn an_exhausted_window_blocks_its_group_until_every_empty_window_resets() 
 #[tokio::test]
 async fn a_model_listed_in_two_groups_cannot_exhaust_either_group() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.0), Duration::ZERO).await;
     Mock::given(path("/v1alpha:fetchConfig"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"availableExperiences":[
@@ -333,11 +505,13 @@ async fn a_model_listed_in_two_groups_cannot_exhaust_either_group() {
 #[tokio::test]
 async fn in_flight_quota_query_keeps_newer_rejections_until_a_later_query() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     two_groups(&server, Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
     f.quota.refresh(account.id()).await.unwrap();
     server.reset().await;
+    crate::support::projectless(&server).await;
     two_groups(&server, Duration::from_millis(150)).await;
     let id = account.id().clone();
     let service = f.quota.clone();
@@ -427,6 +601,7 @@ async fn platform_query_settings_select_new_accounts_in_a_mixed_commit() {
 #[tokio::test]
 async fn passive_queries_allow_initial_and_explicit_observations() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.5), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     f.store
@@ -513,6 +688,7 @@ async fn passive_queries_allow_initial_and_explicit_observations() {
 #[tokio::test]
 async fn background_refresh_requires_new_generation_and_an_aged_snapshot() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.5), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary();
@@ -572,6 +748,7 @@ async fn used_group_windows_refresh_after_reset_without_generation() {
     use std::sync::atomic::Ordering;
 
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     two_groups(&server, Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary();
@@ -618,6 +795,7 @@ async fn used_group_windows_refresh_after_reset_without_generation() {
 #[tokio::test]
 async fn failed_window_refresh_preserves_quota_and_defers_retry() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     two_groups(&server, Duration::ZERO).await;
     gemini_reset(&server, Some(0.0), 180).await;
     let f = Fixture::new(&server.uri());
@@ -631,7 +809,7 @@ async fn failed_window_refresh_preserves_quota_and_defers_retry() {
         .with_priority(1)
         .mount(&server)
         .await;
-    assert!(f.quota.reconcile(&cancel).await.is_err());
+    f.quota.reconcile(&cancel).await.unwrap();
     let requests = server.received_requests().await.unwrap().len();
     f.quota.reconcile(&cancel).await.unwrap();
     assert_eq!(server.received_requests().await.unwrap().len(), requests);
@@ -645,6 +823,7 @@ async fn failed_window_refresh_preserves_quota_and_defers_retry() {
 async fn exhausted_quota_is_rechecked_when_due_even_without_generation() {
     use gateway_core::account::QuotaEvidence;
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.5), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary();
@@ -685,12 +864,32 @@ async fn exhausted_quota_is_rechecked_when_due_even_without_generation() {
 #[tokio::test]
 async fn quota_and_catalog_refresh_use_current_global_identity() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.5), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
-    for version in ["9.8.7", "1.6.1"] {
+    for (client, platform, version, user_agent) in [
+        (
+            "desktop",
+            "macos",
+            "2.43.0",
+            "antigravity/hub/2.43.0 (aidev_client; os_type=darwin; arch=arm64)",
+        ),
+        (
+            "cli",
+            "linux",
+            "9.8.7",
+            "antigravity/cli/9.8.7 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)",
+        ),
+        (
+            "cli",
+            "linux",
+            "1.6.1",
+            "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)",
+        ),
+    ] {
         *f.store.request_profile.lock().unwrap() = Some(crate::profile::object(
-            json!({"client":"cli","platform":"linux","versionMode":"fixed","clientVersion":version,"arch":null}),
+            json!({"client":client,"platform":platform,"versionMode":"fixed","clientVersion":version,"arch":null}),
         ));
         let before = server.received_requests().await.unwrap().len();
         f.quota.refresh(account.id()).await.unwrap();
@@ -699,8 +898,14 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
             .await
             .unwrap();
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len() - before, 4);
+        assert_eq!(requests.len() - before, if before == 0 { 6 } else { 5 });
         for request in &requests[before..] {
+            if request.url.path() == "/v1internal:loadCodeAssist" {
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.headers["user-agent"], user_agent);
+                assert_eq!(request.headers["x-aicode-account-track"], "consumer");
+                continue;
+            }
             assert_eq!(request.method, "GET");
             assert!(matches!(
                 request.url.path(),
@@ -708,12 +913,11 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
             ));
             assert!(request.body.is_empty());
             assert_eq!(request.headers["x-aicode-account-track"], "consumer");
-            assert_eq!(
-                request.headers["user-agent"],
-                format!(
-                    "antigravity/cli/{version} (aidev_client; os_type=linux; arch=amd64; auth_method=consumer)"
-                )
-            );
+            assert_eq!(request.headers["user-agent"], user_agent);
+            assert_eq!(request.headers["accept-encoding"], "gzip");
+            for header in ["content-type", "x-goog-api-client", "x-goog-user-project"] {
+                assert!(!request.headers.contains_key(header), "{header}");
+            }
         }
     }
     *f.store.request_profile.lock().unwrap() =
@@ -725,7 +929,7 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
             .await
             .is_err()
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 8);
+    assert_eq!(server.received_requests().await.unwrap().len(), 16);
 }
 
 #[tokio::test]
@@ -734,6 +938,7 @@ async fn account_and_request_plans_use_the_first_official_license_name() {
     use gateway_core::engine::provider::Provider as _;
 
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(1.0), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
@@ -781,6 +986,7 @@ async fn account_and_request_plans_use_the_first_official_license_name() {
 #[tokio::test]
 async fn informational_workspace_group_keeps_the_plan_without_inventing_windows() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     let id = "ws-gemini-teams-standard-tier";
     Mock::given(path("/v1alpha:fetchLicenses"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -827,6 +1033,7 @@ async fn informational_workspace_group_keeps_the_plan_without_inventing_windows(
 #[tokio::test]
 async fn quota_refresh_projects_paid_plan_without_exhausting_other_models() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.0), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
@@ -889,6 +1096,7 @@ async fn quota_refresh_projects_paid_plan_without_exhausting_other_models() {
 #[tokio::test]
 async fn protobuf_null_fraction_is_zero_in_returned_buckets() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(null), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
@@ -910,6 +1118,7 @@ async fn protobuf_null_fraction_is_zero_in_returned_buckets() {
 async fn failed_quota_observation_preserves_the_first_model_catalog() {
     for remaining in [json!(0.5), json!("invalid")] {
         let server = MockServer::start().await;
+        crate::support::projectless(&server).await;
         upstream(&server, remaining.clone(), Duration::ZERO).await;
         if remaining.is_number() {
             Mock::given(path("/v1alpha:fetchQuotaStatus"))
@@ -942,12 +1151,14 @@ async fn failed_quota_observation_preserves_the_first_model_catalog() {
 #[tokio::test]
 async fn failed_or_stale_refresh_preserves_persisted_quota() {
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.5), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
     f.quota.refresh(account.id()).await.unwrap();
     let first = f.store.primary().quota.lock().unwrap().clone().unwrap();
     server.reset().await;
+    crate::support::projectless(&server).await;
     Mock::given(path("/v1alpha:fetchLicenses"))
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
@@ -957,7 +1168,12 @@ async fn failed_or_stale_refresh_preserves_persisted_quota() {
         f.store.primary().quota.lock().unwrap().clone().unwrap(),
         first
     );
+    // 退避到期后再验证实际在途请求的凭据版本隔离
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
     server.reset().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.0), Duration::from_millis(150)).await;
     let service = f.quota.clone();
     let id = account.id().clone();
@@ -1024,6 +1240,7 @@ async fn peer_model_facts_keep_membership_quota_and_revision_separate() {
         account::QuotaAccessState, engine::provider::Provider, error::ProviderErrorKind,
     };
     let server = MockServer::start().await;
+    crate::support::projectless(&server).await;
     upstream(&server, json!(0.0), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = crate::support::account_record();
@@ -1098,6 +1315,7 @@ async fn peer_model_facts_keep_membership_quota_and_revision_separate() {
 async fn exhausted_model_without_reset_releases_scheduling_and_peer_facts_at_five_minutes() {
     for other_reset in [None, Some(90), Some(1200)] {
         let server = MockServer::start().await;
+        crate::support::projectless(&server).await;
         let f = Fixture::new(&server.uri());
         let account = f.store.primary().loaded.lock().unwrap().account.clone();
         let peer = crate::support::account_record();
@@ -1185,6 +1403,7 @@ async fn google_one_credits_require_opt_in_and_sufficient_balance() {
     use gateway_core::engine::provider::Provider;
     for (balance, usable) in [("9", false), ("10", true)] {
         let server = MockServer::start().await;
+        crate::support::projectless(&server).await;
         Mock::given(path("/v1alpha:fetchLicenses"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "licenses":[{"userTier":"g1-pro-tier","tierDisplayName":"Google AI Pro"}]

@@ -1,6 +1,7 @@
 //! 首部与最近事件同时保留，流式 delta 合并，所有淘汰均有计数
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::ProviderError;
 
-use super::capture::{bounded, diagnostic_event_json, diagnostic_event_type};
+use super::capture::{bounded, diagnostic_event_json, diagnostic_event_type, known_event_type};
 use super::{body_fingerprint, diagnostic_headers};
 
 /// 完整诊断快照的编码上限，生产者与持久化适配器共用
@@ -223,43 +224,128 @@ impl TraceContext {
 
     /// 已转储原始数据时，只提取完整事件的安全摘要
     pub fn capture_named_event(&self, stage: &'static str, bytes: &[u8], name: Option<&str>) {
-        if self.state.is_none() {
+        if !self.inspect_body(stage, bytes) {
             return;
         }
-        let fingerprint = body_fingerprint(bytes);
-        if bytes.len() > 128 * 1024 {
-            self.record("capture.gap", json!({"reason": "json_inspection_size_limit", "stage": stage, "body": fingerprint}));
-            return;
+        if may_contain_delta_event(bytes, name) {
+            match probe_json_event_type(bytes) {
+                Ok(probed) => {
+                    let event_type = probed.as_deref().or(name);
+                    if let Some(event_type) = event_type.filter(|kind| kind.ends_with(".delta")) {
+                        let (merged, kind) = self.merge_delta_by_name(stage, event_type);
+                        if !merged {
+                            let kind = kind.unwrap_or_else(|| diagnostic_event_type(event_type));
+                            self.push(
+                                stage,
+                                json!({
+                                    "body": body_fingerprint(bytes),
+                                    "eventType": kind,
+                                    "jsonValid": true,
+                                    "metadata": null,
+                                }),
+                                true,
+                            );
+                        }
+                        return;
+                    }
+                }
+                Err(_) => {
+                    self.record_event(stage, bytes, None, name);
+                    return;
+                }
+            }
         }
         let parsed = serde_json::from_slice::<Value>(bytes).ok();
+        self.record_event(stage, bytes, parsed.as_ref(), name);
+    }
+
+    /// 复用传输层对同一帧的解析结果，解析失败时仍按原始字节记录
+    pub fn capture_parsed(&self, stage: &'static str, bytes: &[u8], parsed: Option<&Value>) {
+        self.dump(stage, bytes);
+        if self.inspect_body(stage, bytes) {
+            self.record_event(stage, bytes, parsed, None);
+        }
+    }
+
+    fn inspect_body(&self, stage: &'static str, bytes: &[u8]) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        if bytes.len() > 128 * 1024 {
+            self.record("capture.gap", json!({"reason": "json_inspection_size_limit", "stage": stage, "body": body_fingerprint(bytes)}));
+            return false;
+        }
+        true
+    }
+
+    fn record_event(
+        &self,
+        stage: &'static str,
+        bytes: &[u8],
+        parsed: Option<&Value>,
+        name: Option<&str>,
+    ) {
         let event_type = parsed
-            .as_ref()
             .and_then(|v| v.get("type"))
             .and_then(Value::as_str)
             .or(name);
-        // 后缀只用于观测合并，不授予明文权限；未知事件用摘要区分，避免合并成同一类
+        // 后缀只用于观测合并，不授予明文权限，未知事件用摘要区分
         let delta = event_type.is_some_and(|kind| kind.ends_with(".delta"));
+        let mut precomputed_kind = None;
+        if let Some(event_type) = event_type.filter(|_| delta) {
+            let (merged, kind) = self.merge_delta_by_name(stage, event_type);
+            if merged {
+                return;
+            }
+            precomputed_kind = kind;
+        }
+        let kind = precomputed_kind.or_else(|| event_type.map(diagnostic_event_type));
         let data = json!({
-            "body": fingerprint,
-            "eventType": event_type.map(diagnostic_event_type),
+            "body": body_fingerprint(bytes),
+            "eventType": kind,
             "jsonValid": parsed.is_some(),
-            "metadata": parsed.as_ref().filter(|_| !delta)
+            "metadata": parsed.filter(|_| !delta)
                 .map(|value| diagnostic_event_json(value, stage)),
         });
         self.push(stage, data, delta);
     }
 
-    /// 只记录业务解析边界；metadata 已由 transport 在解析前捕获
+    /// 只记录业务解析边界，metadata 已由 transport 在解析前捕获
     pub fn wire_event(&self, protocol: &str, event_type: Option<&str>) {
+        if !self.is_enabled() {
+            return;
+        }
         let delta = event_type.is_some_and(|kind| kind.ends_with(".delta"));
+        let mut precomputed_kind = None;
+        if let Some(event_type) = event_type.filter(|_| delta) {
+            let (merged, kind) = self.merge_delta_by_name("provider.event", event_type);
+            if merged {
+                return;
+            }
+            precomputed_kind = kind;
+        }
+        let kind = precomputed_kind.or_else(|| event_type.map(diagnostic_event_type));
         self.push(
             "provider.event",
-            json!({
-                "protocol": protocol,
-                "eventType": event_type.map(diagnostic_event_type),
-            }),
+            json!({"protocol": protocol, "eventType": kind}),
             delta,
         );
+    }
+
+    // 合并只保留首帧证据，已知事件类型直接按字符串比较，避免每次合并都分配 Value
+    fn merge_delta_by_name(&self, stage: &'static str, event_type: &str) -> (bool, Option<Value>) {
+        let Some(state) = self.state.as_ref() else {
+            return (false, None);
+        };
+        let kind = (!known_event_type(event_type)).then(|| body_fingerprint(event_type.as_bytes()));
+        let mut state = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let merged = match &kind {
+            None => state.merge_delta_str(self, stage, event_type),
+            Some(summary) => state.merge_delta(self, stage, Some(summary)),
+        };
+        (merged, kind)
     }
 
     /// 完整报文捕获与摘要使用相同 request / attempt / exchange ID
@@ -330,14 +416,10 @@ impl TraceContext {
         let Some(state) = &self.state else { return };
         let mut encoded = serde_json::to_vec(&data).unwrap_or_default();
         if encoded.len() > data_limit {
-            let mut summary = json!({"truncated": true, "summary": body_fingerprint(&encoded),
-                "eventType": data.get("eventType"), "body": data.get("body"),
-                "jsonValid": data.get("jsonValid"),
-            });
+            let mut summary = json!({"truncated": true, "summary": body_fingerprint(&encoded)});
             if stage == "attempt.failed" {
                 // 过长诊断的指纹不能挤掉已经由 Provider 分类的失败原因
                 // 保持有界，完整诊断仍由终态错误记录保存
-                summary = json!({"truncated": true, "summary": body_fingerprint(&encoded)});
                 for key in ["kind", "sendState"] {
                     if let Some(value) = data.get(key).and_then(Value::as_str) {
                         summary[key] = json!(bounded(value, 64));
@@ -379,6 +461,10 @@ impl TraceContext {
                     }
                     summary["diagnostic"] = kept;
                 }
+            } else {
+                for key in ["eventType", "body", "jsonValid"] {
+                    summary[key] = data[key].clone();
+                }
             }
             data = summary;
             encoded = serde_json::to_vec(&data).unwrap_or_default();
@@ -386,31 +472,11 @@ impl TraceContext {
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.sequence += 1;
-        if state.stage_counts.contains_key(stage) || state.stage_counts.len() < 64 {
-            *state.stage_counts.entry(stage).or_default() += 1;
-        } else {
-            state.stage_count_overflow += 1;
-        }
-        let sequence = state.sequence;
-        let elapsed_ms = u64::try_from(state.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if coalesce
-            && let Some(last) = state.events.iter_mut().rev().find(|event| {
-                !event.evidence
-                    && event.stage == stage
-                    && event.attempt_index == self.attempt_index
-                    && event.exchange_id == self.exchange_id
-            })
-            && last.stage == stage
-            && last.attempt_index == self.attempt_index
-            && last.exchange_id == self.exchange_id
-            && last.data.get("eventType") == data.get("eventType")
-        {
-            last.count += 1;
-            last.last_sequence = sequence;
-            last.last_elapsed_ms = elapsed_ms;
+        // 准备首帧期间其他任务仍可能写入同一时间线
+        if coalesce && state.merge_delta(self, stage, data.get("eventType")) {
             return;
         }
+        let (sequence, elapsed_ms) = state.advance(stage);
         // 普通日志只输出有界安全事实；进程意外退出时仍可按 ID 检索已发生阶段
         tracing::info!(target: "request_trace", request_id = %state.request_id,
             attempt_index = self.attempt_index, exchange_id = self.exchange_id,
@@ -459,6 +525,62 @@ impl TraceContext {
 }
 
 impl TraceState {
+    fn advance(&mut self, stage: &'static str) -> (u64, u64) {
+        self.sequence += 1;
+        if self.stage_counts.contains_key(stage) || self.stage_counts.len() < 64 {
+            *self.stage_counts.entry(stage).or_default() += 1;
+        } else {
+            self.stage_count_overflow += 1;
+        }
+        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (self.sequence, elapsed_ms)
+    }
+
+    fn merge_delta(
+        &mut self,
+        context: &TraceContext,
+        stage: &'static str,
+        kind: Option<&Value>,
+    ) -> bool {
+        self.merge_delta_where(context, stage, |current| current == kind)
+    }
+
+    fn merge_delta_str(
+        &mut self,
+        context: &TraceContext,
+        stage: &'static str,
+        event_type: &str,
+    ) -> bool {
+        self.merge_delta_where(context, stage, |current| {
+            current.and_then(Value::as_str) == Some(event_type)
+        })
+    }
+
+    fn merge_delta_where(
+        &mut self,
+        context: &TraceContext,
+        stage: &'static str,
+        matches_kind: impl FnOnce(Option<&Value>) -> bool,
+    ) -> bool {
+        let Some(index) = self.events.iter().rposition(|event| {
+            !event.evidence
+                && event.stage == stage
+                && event.attempt_index == context.attempt_index
+                && event.exchange_id == context.exchange_id
+        }) else {
+            return false;
+        };
+        if !matches_kind(self.events[index].data.get("eventType")) {
+            return false;
+        }
+        let (sequence, elapsed_ms) = self.advance(stage);
+        let last = &mut self.events[index];
+        last.count += 1;
+        last.last_sequence = sequence;
+        last.last_elapsed_ms = elapsed_ms;
+        true
+    }
+
     fn snapshot(&self) -> Value {
         json!({
             "schemaVersion": 3, "requestId": self.request_id, "turnHash": self.turn_hash,
@@ -536,4 +658,176 @@ impl Drop for TraceState {
             dropped_events = self.dropped_events, wire_frames = self.wire_frames,
             wire_bytes = self.wire_bytes, "request diagnostic capture closed");
     }
+}
+
+fn may_contain_delta_event(bytes: &[u8], name: Option<&str>) -> bool {
+    // IgnoredAny 不提供完整 Value 的深度与字符串校验
+    // 快路径只处理普通 ASCII 扁平对象，其他形状由原解析器决定诊断事实
+    let object = bytes.trim_ascii_start();
+    if object.first() != Some(&b'{')
+        || object[1..]
+            .iter()
+            .any(|b| !b.is_ascii() || matches!(b, b'{' | b'[' | b'\\' | b'$'))
+    {
+        return false;
+    }
+    if name.is_some_and(|kind| kind.ends_with(".delta")) {
+        return true;
+    }
+    let mut rest = bytes;
+    while let Some(dot) = rest.iter().position(|byte| *byte == b'.') {
+        rest = &rest[dot + 1..];
+        if rest.starts_with(b"delta") {
+            return true;
+        }
+    }
+    false
+}
+
+// 校验完整 JSON 语法并仅提取顶层字符串 type，避免为可合并的 delta 帧构造整棵 Value 树
+fn probe_json_event_type(bytes: &[u8]) -> Result<Option<Cow<'_, str>>, serde_json::Error> {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    macro_rules! accept_non_string_primitives {
+        ($wrap:ident) => {
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok($wrap(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok($wrap(None))
+            }
+        };
+    }
+
+    struct MapKeyIsType(bool);
+
+    impl<'de> Deserialize<'de> for MapKeyIsType {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct KeyVisitor;
+
+            impl<'de> Visitor<'de> for KeyVisitor {
+                type Value = MapKeyIsType;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON object key")
+                }
+
+                fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                    Ok(MapKeyIsType(value == "type"))
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(MapKeyIsType(value == "type"))
+                }
+            }
+
+            deserializer.deserialize_str(KeyVisitor)
+        }
+    }
+
+    struct OptionalString<'a>(Option<Cow<'a, str>>);
+
+    impl<'de> Deserialize<'de> for OptionalString<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct StringOrIgnored;
+
+            impl<'de> Visitor<'de> for StringOrIgnored {
+                type Value = OptionalString<'de>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any valid JSON value")
+                }
+
+                accept_non_string_primitives!(OptionalString);
+
+                fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                    Ok(OptionalString(Some(Cow::Borrowed(value))))
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(OptionalString(Some(Cow::Owned(value.to_owned()))))
+                }
+
+                fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                    Ok(OptionalString(Some(Cow::Owned(value))))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(OptionalString(None))
+                }
+            }
+
+            deserializer.deserialize_any(StringOrIgnored)
+        }
+    }
+
+    struct EventProbe<'a>(Option<Cow<'a, str>>);
+
+    impl<'de> Deserialize<'de> for EventProbe<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ProbeVisitor;
+
+            impl<'de> Visitor<'de> for ProbeVisitor {
+                type Value = EventProbe<'de>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("any valid JSON value")
+                }
+
+                accept_non_string_primitives!(EventProbe);
+
+                fn visit_borrowed_str<E>(self, _: &'de str) -> Result<Self::Value, E> {
+                    Ok(EventProbe(None))
+                }
+
+                fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(EventProbe(None))
+                }
+
+                fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                    Ok(EventProbe(None))
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut event_type = None;
+                    while let Some(MapKeyIsType(is_type)) = map.next_key::<MapKeyIsType>()? {
+                        if is_type {
+                            // 重复键与 serde_json::Value 一致，以后出现的值为准
+                            event_type = map.next_value::<OptionalString<'de>>()?.0;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(EventProbe(event_type))
+                }
+            }
+
+            deserializer.deserialize_any(ProbeVisitor)
+        }
+    }
+
+    serde_json::from_slice::<EventProbe<'_>>(bytes).map(|probe| probe.0)
 }

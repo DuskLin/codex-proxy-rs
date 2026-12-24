@@ -367,6 +367,7 @@ where
                 client_ip: request.client_ip,
                 started_at: request.started_at,
             }),
+            request_reasoning_effort: request.reasoning_effort.clone(),
             pending_request: Some(request),
             request_persisted: false,
             response_control,
@@ -522,6 +523,7 @@ pub struct ResponseExecutionSession<S: ?Sized> {
     deadline_timer: Fuse<BoxFuture<'static, ()>>,
     lease_metadata: Arc<crate::provider_ports::ProviderLeaseMetadata>,
     pending_request: Option<NewModelRequest>,
+    request_reasoning_effort: Option<String>,
     requested_model: Option<crate::routing::PublicModelId>,
     request_persisted: bool,
     response_control: Option<super::response_control::ResponseControl>,
@@ -1530,6 +1532,10 @@ where
             ));
         }
         let attempt_record = AttemptRecord {
+            reasoning_effort: self
+                .request_reasoning_effort
+                .clone()
+                .or_else(|| metadata.default_reasoning_effort().map(str::to_owned)),
             account_snapshot: metadata.account_snapshot().cloned(),
             request_id: self.request_id.clone(),
             attempt_count: next_attempt,
@@ -2231,17 +2237,15 @@ where
         event: &ProviderEvent,
         attempt: Option<WebSocketResponseAttempt>,
     ) {
-        let Some(observer) = self.request_observation.clone() else {
-            return;
-        };
-        let Some(wire) = event.wire_event().cloned() else {
-            return;
-        };
-        let Some(attempt) = attempt else {
+        let (Some(attempt), Some(observer), Some(wire)) = (
+            attempt,
+            self.request_observation.as_ref(),
+            event.wire_event(),
+        ) else {
             return;
         };
         self.websocket_observation_sequence = self.websocket_observation_sequence.saturating_add(1);
-        observer.websocket_response(attempt, self.websocket_observation_sequence, wire);
+        observer.websocket_response(attempt, self.websocket_observation_sequence, wire.clone());
     }
 
     fn reset_uncommitted_observations(&mut self) {

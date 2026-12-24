@@ -108,15 +108,16 @@ pub(crate) const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE: &str =
     "websocket_connection_limit_reached";
 
 /// 若首个可投递 WebSocket 帧是连接寿命限制错误，保留原始失败事实而不改变恢复分类
-pub(crate) fn websocket_connection_limit_failure(frame: &[u8]) -> Option<ResponsesSseFailure> {
-    let text = std::str::from_utf8(frame).ok()?;
-    let value = serde_json::from_str::<Value>(text).ok()?;
-    if websocket_event_type(&value) != Some("error") {
+pub(crate) fn websocket_connection_limit_failure(
+    text: &str,
+    value: &Value,
+) -> Option<ResponsesSseFailure> {
+    if websocket_event_type(value) != Some("error") {
         return None;
     }
     let code = value.pointer("/error/code").and_then(Value::as_str)?;
     (code == WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE).then(|| {
-        let mut failure = ResponsesSseFailure::from_raw_event("error", text, &value);
+        let mut failure = ResponsesSseFailure::from_raw_event("error", text, value);
         if value
             .pointer("/error/message")
             .and_then(Value::as_str)
@@ -228,9 +229,26 @@ impl serde::Serialize for ResponseCreateFrame<'_> {
 pub fn websocket_response_create_payload_text(
     request: &CodexResponsesRequest,
 ) -> Result<String, serde_json::Error> {
-    serde_json::to_string(&ResponseCreateFrame {
-        body: request.body(),
-    })
+    websocket_response_create_payload_text_with_capacity(request, 0)
+}
+
+pub(crate) fn websocket_response_create_payload_text_with_capacity(
+    request: &CodexResponsesRequest,
+    capacity: usize,
+) -> Result<String, serde_json::Error> {
+    if capacity <= 128 {
+        return serde_json::to_string(&ResponseCreateFrame {
+            body: request.body(),
+        });
+    }
+    let mut encoded = Vec::with_capacity(capacity);
+    serde_json::to_writer(
+        &mut encoded,
+        &ResponseCreateFrame {
+            body: request.body(),
+        },
+    )?;
+    String::from_utf8(encoded).map_err(serde::ser::Error::custom)
 }
 
 fn websocket_payload_keys(request: &CodexResponsesRequest) -> Vec<String> {
