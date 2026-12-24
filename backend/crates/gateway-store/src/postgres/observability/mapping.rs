@@ -453,6 +453,7 @@ pub(crate) fn usage_list_record_from_row(
         reasoning_preset: get(row, "reasoning_preset")?,
         subagent_kind: get(row, "subagent_kind")?,
         compact: get(row, "compact")?,
+        independent_request: get(row, "independent_request")?,
         started_at: get(row, "started_at")?,
     })
 }

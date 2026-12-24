@@ -536,6 +536,7 @@ fn total_record(
         reasoning_preset: None,
         subagent_kind: None,
         compact: false,
+        independent_request: false,
         started_at: now,
     }
 }

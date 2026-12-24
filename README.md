@@ -17,7 +17,7 @@
 </div>
 
 > [!NOTE]
-> 支持 OpenAI（Codex）、xAI（Grok）和 Google Antigravity 账号。API Key 上游可使用 OpenAI Responses、Anthropic Messages 或 Google GenAI，支持的协议取决于所选平台。详见[账号接入](docs/api.md#账号能力导入与-oauth)
+> 支持 OpenAI（Codex）、xAI（Grok）、Google Antigravity 和 Command Code 订阅账号。API Key 上游可使用 OpenAI Responses、Anthropic Messages 或 Google GenAI，支持的协议取决于所选平台。详见[账号接入](docs/api.md#账号能力导入与-oauth)
 
 ## 快速预览
 

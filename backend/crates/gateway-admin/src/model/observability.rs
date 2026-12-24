@@ -1033,6 +1033,7 @@ pub struct UsageListRecord {
     pub reasoning_preset: Option<String>,
     pub subagent_kind: Option<String>,
     pub compact: bool,
+    pub independent_request: bool,
     pub started_at: DateTime<Utc>,
 }
 

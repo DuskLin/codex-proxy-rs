@@ -211,6 +211,7 @@
         "daily": "日額度",
         "weekly": "周額度",
         "monthly": "月額度",
+        "total": "總額度",
         "annual": "年額度",
         "primary": "主額度",
         "secondary": "次級額度",
@@ -291,6 +292,7 @@
       "apiPrefix": "API 前綴",
       "apiKeyPlaceholder": "留空保留當前密鑰",
       "enterUpstreamKey": "輸入上游密鑰",
+      "allowIndependentRequests": "允許獨立請求",
       "protocolLabel": "上游協議",
       "transportLabel": "傳輸方式",
       "validation": {
@@ -507,6 +509,7 @@
       "packageDescription": "粘貼或上傳 CPR 賬號包，一次導入多個平臺賬號",
       "oauthDescription": "通過瀏覽器授權導入 {label} 賬號",
       "apiKeyDescription": "使用 API 金鑰接入 {label} 上游",
+      "subscriptionKeyDescription": "使用訂閱密鑰接入 {label} 上游",
       "pasteAccessTokenLineByLineIf": "逐行粘貼 Access Token，未包含 Refresh Token 時無法自動續期",
       "refreshTokenDescription": "逐行粘貼 Refresh Token，導入時將自動換取 Access Token",
       "accountSettings": "賬號設置",

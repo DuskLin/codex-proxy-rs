@@ -121,6 +121,7 @@
       "createdAt": "創建時間",
       "baseUrl": "基礎 URL",
       "apiKey": "API密鑰",
+      "subscriptionKey": "訂閱密鑰",
       "build": "構建"
     },
     "language": "界面語言",

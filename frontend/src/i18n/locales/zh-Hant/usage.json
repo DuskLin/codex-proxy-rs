@@ -98,7 +98,8 @@
       "valueLabel": "請求明細篩選內容"
     },
     "route": {
-      "compressionRequest": "壓縮請求"
+      "compressionRequest": "壓縮請求",
+      "independentRequest": "獨立請求"
     },
     "tokens": {
       "enterToken": "普通輸入 Token",

@@ -8,6 +8,7 @@ const providers = {
   openai: { label: 'OpenAI', icon: 'OpenAI' },
   antigravity: { label: 'Antigravity', icon: 'Antigravity' },
   xai: { label: 'xAI', icon: 'XAI' },
+  commandcode: { label: 'Command Code', icon: 'CommandCode' },
 } as const
 
 export const PROVIDER_IDS = Object.keys(providers) as BuiltinProvider[]
@@ -56,6 +57,7 @@ export function formatAuthenticationLabel(value?: string | null) {
   switch (normalized?.toLowerCase()) {
     case 'oauth': return 'OAuth'
     case 'api_key': return t('common.fields.apiKey')
+    case 'subscription_key': return t('common.fields.subscriptionKey')
     default: return normalized
       ? t('common.providers.customAuth', { normalized })
       : t('common.providers.unknownAuth')

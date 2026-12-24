@@ -36,6 +36,11 @@ const presentations: Record<BuiltinProvider, IdentityPresentation> = {
     emulatedEnvironment: true,
     versionOnly: true,
   },
+  commandcode: {
+    identifier: value => value,
+    emulatedEnvironment: false,
+    versionOnly: false,
+  },
 }
 
 export function describeWireProfile({ provider, attributes }: DashboardWireProfile) {

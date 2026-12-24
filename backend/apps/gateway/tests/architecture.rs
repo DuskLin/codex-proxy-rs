@@ -25,6 +25,7 @@ pub(super) const WORKSPACE_MEMBERS: &[&str] = &[
     "crates/providers/antigravity",
     "crates/providers/openai",
     "crates/providers/xai",
+    "crates/providers/commandcode",
 ];
 
 #[test]
@@ -66,6 +67,7 @@ fn gateway_core_depends_on_no_http_db_redis_or_provider_crate() {
             "provider-antigravity",
             "provider-openai",
             "provider-xai",
+            "provider-commandcode",
         ],
     );
 }
@@ -560,6 +562,7 @@ const PACKAGE_TO_MEMBER: &[(&str, &str)] = &[
     ("provider-antigravity", "crates/providers/antigravity"),
     ("provider-openai", "crates/providers/openai"),
     ("provider-xai", "crates/providers/xai"),
+    ("provider-commandcode", "crates/providers/commandcode"),
 ];
 
 /// SDK 与 Adapter/provider 根门面的稳定合同模块；任何增减都必须同步完成边界审计
@@ -592,6 +595,7 @@ const ADAPTER_PUBLIC_MODULES: &[(&str, &[&str])] = &[
     ),
     ("crates/providers/antigravity", &[]),
     ("crates/providers/xai", &["profile", "transport"]),
+    ("crates/providers/commandcode", &["credential", "transport"]),
 ];
 
 /// 不对应单一生产模块、而是校验 crate/workspace 整体契约的根级测试场景
@@ -612,6 +616,7 @@ const ALLOWED_INTERNAL_EDGES: &[(&str, &str)] = &[
     ("codex-proxy-rs", "provider-antigravity"),
     ("codex-proxy-rs", "provider-openai"),
     ("codex-proxy-rs", "provider-xai"),
+    ("codex-proxy-rs", "provider-commandcode"),
     ("gateway-admin", "gateway-core"),
     ("gateway-admin", "gateway-protocol"),
     ("gateway-api", "gateway-admin"),
@@ -642,6 +647,10 @@ const ALLOWED_INTERNAL_EDGES: &[(&str, &str)] = &[
     ("provider-xai", "gateway-core"),
     ("provider-xai", "gateway-egress"),
     ("provider-xai", "gateway-protocol"),
+    ("provider-commandcode", "gateway-admin"),
+    ("provider-commandcode", "gateway-core"),
+    ("provider-commandcode", "gateway-egress"),
+    ("provider-commandcode", "gateway-protocol"),
 ];
 
 #[test]

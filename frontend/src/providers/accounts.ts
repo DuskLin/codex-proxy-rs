@@ -6,6 +6,8 @@ import ApiKeyImportForm from '@/components/api-key-account/ApiKeyImportForm.vue'
 import { t } from '@/i18n'
 import { upstreamTestFailure } from './antigravity/accounts'
 import { formatAuthenticationLabel, isBuiltinProvider } from './catalog'
+import CommandCodeConnectionEditor from './commandcode/accounts/CommandCodeConnectionEditor.vue'
+import CommandCodeImportForm from './commandcode/accounts/CommandCodeImportForm.vue'
 import { splitDocument, tokenDocuments } from './openai/accounts/import'
 import OpenAiAccountConnectionEditor from './openai/accounts/OpenAiAccountConnectionEditor.vue'
 import OpenAiApiKeyImportForm from './openai/accounts/OpenAiApiKeyImportForm.vue'
@@ -94,6 +96,20 @@ const providers: Record<BuiltinProvider, ProviderAccounts> = {
       description: t('accounts.onboarding.antigravityCallbackHelp'),
     }),
   },
+  commandcode: {
+    modes: ['api_key'],
+    apiKeyImportForm: CommandCodeImportForm,
+    connectionEditor: {
+      authenticationKinds: ['subscription_key'],
+      component: CommandCodeConnectionEditor,
+    },
+    callback: () => ({
+      callbackLabel: t('accounts.onboarding.callbackAddress'),
+      callbackPlaceholder: '',
+      description: '',
+    }),
+  },
+
 }
 
 export function providerAccounts(provider?: string) {
@@ -117,7 +133,11 @@ export function oauthCallback(provider?: string) {
 export function importModeOptions(provider?: string) {
   const labels: Record<AccountImportMode, string> = {
     oauth: formatAuthenticationLabel('oauth'),
-    api_key: formatAuthenticationLabel('api_key'),
+    api_key: formatAuthenticationLabel(
+      provider === 'commandcode'
+        ? 'subscription_key'
+        : 'api_key',
+    ),
     access_token: 'AT',
     refresh_token: 'RT',
     json: t('accounts.onboarding.accountFile'),

@@ -160,7 +160,12 @@ fn token_details_view(usage: &Usage) -> TokenDetailsView {
 }
 
 pub(crate) fn format_money(cost: &domain::CurrencyCost) -> String {
-    format_decimal_currency(cost.amount.as_str(), &cost.currency)
+    let amount = cost.amount.as_str();
+    // DecimalAmount 已去掉尾零，保留不足万分之一美元的单次费用，避免显示为免费
+    if cost.currency == "USD" && amount.starts_with("0.0000") {
+        return format!("${amount}");
+    }
+    format_decimal_currency(amount, &cost.currency)
 }
 
 pub(crate) fn format_token_price(cost: &domain::CurrencyCost) -> String {
@@ -259,6 +264,7 @@ pub(crate) fn usage_list_record_view(
         .or_else(|| record.requested_model_id.clone());
     UsageListRecordView {
         quota_credits_used: record.quota_credits_used,
+        independent_request: record.independent_request,
         error_origin: record.error_origin().as_str(),
         client_status_code: record.client_status_code,
         upstream_status_code: record.upstream_status_code,

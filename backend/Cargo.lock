@@ -924,6 +924,7 @@ dependencies = [
  "gateway-plugin-runtime",
  "gateway-store",
  "provider-antigravity",
+ "provider-commandcode",
  "provider-openai",
  "provider-xai",
  "serde",
@@ -3427,6 +3428,28 @@ dependencies = [
  "uuid",
  "wiremock",
  "zip",
+]
+
+[[package]]
+name = "provider-commandcode"
+version = "0.0.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "gateway-admin",
+ "gateway-core",
+ "gateway-egress",
+ "gateway-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

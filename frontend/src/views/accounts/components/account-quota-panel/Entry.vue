@@ -98,7 +98,7 @@ const items = computed(() => props.windows.map((window) => {
             <span class="flex shrink-0 items-baseline gap-1.5 font-mono font-heavy tabular-nums">
               <template v-if="item.amountUsedDisplay">
                 <strong class="text-z-text-quaternary">
-                  {{ item.amountUsedDisplay }}<template v-if="item.usedPercent === null"> / {{ item.quotaValueDisplay }}</template>
+                  {{ item.amountUsedDisplay }}<template v-if="item.allowanceDisplay || item.usedPercent === null"> / {{ item.allowanceDisplay ?? item.quotaValueDisplay }}</template>
                 </strong>
                 <span v-if="item.localUsageDisplay" class="font-normal text-z-text-quaternary" aria-hidden="true">·</span>
               </template>
@@ -109,7 +109,7 @@ const items = computed(() => props.windows.map((window) => {
                 {{ item.localUsageDisplay }}
               </strong>
               <strong
-                v-if="!item.amountUsedDisplay || item.usedPercent !== null"
+                v-if="(!item.amountUsedDisplay || item.usedPercent !== null) && !item.allowanceDisplay"
                 :class="item.percentTextClass"
               >
                 {{ item.quotaValueDisplay }}

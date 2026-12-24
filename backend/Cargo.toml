@@ -14,6 +14,7 @@ members = [
     "crates/providers/antigravity",
     "crates/providers/openai",
     "crates/providers/xai",
+    "crates/providers/commandcode",
 ]
 resolver = "3"
 

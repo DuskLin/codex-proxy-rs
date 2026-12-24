@@ -5,7 +5,12 @@ const clientPresets = {
   openai: { app: 'codex', model: 'gpt-6-luna' },
   xai: { app: 'grokbuild', model: 'grok-4.7' },
   antigravity: { app: 'agy', model: 'Gemini 4 Neon (High)' },
-} satisfies Record<BuiltinProvider, { app: string, model: string }>
+  commandcode: { app: 'claude' },
+} satisfies Record<BuiltinProvider, { app: string, model?: string }>
+
+function clientPreset(provider: BuiltinProvider) {
+  return clientPresets[provider]
+}
 
 interface SetupInput {
   provider: BuiltinProvider
@@ -55,6 +60,19 @@ export function buildClientConfig({ provider, root, apiKey, websocketEnabled }: 
     return {
       title: '~/.codex/config.toml',
       text: buildCodexConfig(apiKey, baseUrl, websocketEnabled),
+    }
+  }
+  if (provider === 'commandcode') {
+    return {
+      title: '~/.claude/settings.json',
+      text: `${JSON.stringify({
+        $schema: 'https://json.schemastore.org/claude-code-settings.json',
+        env: {
+          ANTHROPIC_BASE_URL: root,
+          ANTHROPIC_AUTH_TOKEN: apiKey,
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        },
+      }, null, 2)}\n`,
     }
   }
   if (provider === 'xai') {
@@ -126,14 +144,18 @@ function buildUsageScript(apiKey: string, baseUrl: string) {
 export function buildCcSwitchImportDeeplink(input: CcSwitchImportInput): string {
   const root = resolveServiceRootUrl()
   const baseUrl = `${root}/v1`
-  const endpoint = input.provider === 'antigravity'
+  const preset = clientPreset(input.provider)
+  const endpoint = input.provider === 'antigravity' || input.provider === 'commandcode'
     ? root
     : baseUrl
-  // 导入端会重建 Codex 配置，只传连接信息和用量查询，不传无法保留的完整模板
+  // 导入端会重建客户端配置，只传连接信息和用量查询，不传无法保留的完整模板
   const entries: [string, string][] = [
     ['resource', 'provider'],
-    ['app', clientPresets[input.provider].app],
-    ['model', clientPresets[input.provider].model],
+    ['app', preset.app],
+  ]
+  if ('model' in preset && preset.model)
+    entries.push(['model', preset.model])
+  entries.push(
     ['name', input.providerName],
     ['homepage', root],
     ['endpoint', endpoint],
@@ -144,7 +166,7 @@ export function buildCcSwitchImportDeeplink(input: CcSwitchImportInput): string 
       encodeBase64(buildUsageScript(input.apiKey, baseUrl)),
     ],
     ['usageAutoInterval', '30'],
-  ]
+  )
 
   return `ccswitch://v1/import?${new URLSearchParams(entries).toString()}`
 }

@@ -98,7 +98,8 @@
       "valueLabel": "请求明细筛选内容"
     },
     "route": {
-      "compressionRequest": "压缩请求"
+      "compressionRequest": "压缩请求",
+      "independentRequest": "独立请求"
     },
     "tokens": {
       "enterToken": "普通输入 Token",

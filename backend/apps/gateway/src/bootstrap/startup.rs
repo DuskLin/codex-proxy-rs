@@ -92,9 +92,13 @@ impl Providers {
         environment
             .host
             .report_startup_ready("Antigravity Provider");
+        let commandcode = provider_commandcode::initialize(ports.clone()).await?;
+        environment
+            .host
+            .report_startup_ready("Command Code Provider");
         let xai = provider_xai::initialize(ports, environment.timezone).await?;
         environment.host.report_startup_ready("xAI Provider");
-        let bundles = [openai, xai, antigravity];
+        let bundles = [openai, xai, antigravity, commandcode];
         let admin = ProviderAdminRegistry::new(bundles.iter().map(|bundle| bundle.admin.clone()))
             .map_err(|_| AdminError::invalid("Provider 管理身份或能力重复注册"))?;
         let core = ProviderRegistry::new(bundles.iter().map(|bundle| bundle.core.clone()))?

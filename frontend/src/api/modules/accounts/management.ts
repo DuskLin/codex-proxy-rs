@@ -57,6 +57,7 @@ export interface AccountConnectionUpdate {
   protocol?: 'responses' | 'messages'
   transport?: 'http' | 'prefer_websocket'
   apiKey?: string
+  allowIndependentRequests?: boolean
 }
 
 interface AccountUpdateParam {

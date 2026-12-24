@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n'
 
 import IconHintPopover from '@/components/IconHintPopover.vue'
 
-const props = defineProps<{ record: { route: string | null, compact?: boolean } }>()
+const props = defineProps<{ record: { route: string | null, compact?: boolean, independentRequest?: boolean } }>()
 
 const { t } = useI18n({ useScope: 'global' })
 const routeLabel = computed(() => {
@@ -19,6 +19,7 @@ const routeLabel = computed(() => {
 <template>
   <div class="inline-flex max-w-full items-center gap-1.5 whitespace-nowrap">
     <code class="min-w-0 truncate font-mono text-z-sm font-emphasis">{{ routeLabel }}</code>
+    <span v-if="record.independentRequest" class="shrink-0 rounded-md bg-z-orange-container-strong px-1.5 py-0.5 text-[10px] font-bold text-z-orange-on-container">{{ t('usage.route.independentRequest') }}</span>
     <IconHintPopover
       v-if="record.compact"
       class="inline-flex shrink-0 text-z-orange-text"

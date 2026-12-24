@@ -26,6 +26,8 @@ export function resolveAccountCreatePresentation(input: {
     description = t('accounts.onboarding.reauthorizeDescription')
   else if (mode === 'oauth')
     description = t('accounts.onboarding.oauthDescription', { label })
+  else if (mode === 'api_key' && id === 'commandcode')
+    description = t('accounts.onboarding.subscriptionKeyDescription', { label })
   else if (mode === 'api_key')
     description = t('accounts.onboarding.apiKeyDescription', { label })
   else if (mode === 'access_token')

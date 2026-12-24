@@ -117,6 +117,14 @@ const modelRouteItems = computed(() => [
     value: props.record.route,
     mono: true,
   },
+  ...(props.record.metadata?.independentRequest === true
+    ? [
+        {
+          label: t('usage.route.independentRequest'),
+          value: t('usage.route.independentRequest'),
+        },
+      ]
+    : []),
   {
     label: t('usage.fields.reasoningEffort'),
     value: usageReasoningEffort(props.record),

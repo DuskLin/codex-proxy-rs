@@ -1189,6 +1189,7 @@ async fn usage_route_projects_request_facts_and_billing() {
             reasoning_preset: Some("ultra".to_owned()),
             subagent_kind: Some("worker".to_owned()),
             compact: true,
+            independent_request: false,
             started_at: Utc::now(),
         });
     {
@@ -1230,6 +1231,35 @@ async fn usage_route_projects_request_facts_and_billing() {
         agy.provider_account_plan_type = Some("g1-pro-tier".to_owned());
         agy.provider_account_plan_type_display = Some("Pro subscription".to_owned());
         records.push(agy);
+        let mut command = records[0].clone();
+        command.id = "request_commandcode".to_owned();
+        command.provider_kind = Some("commandcode".to_owned());
+        command.provider_account_plan_type = Some("individual-goat".to_owned());
+        command.provider_account_plan_type_display = Some("GOAT".to_owned());
+        command.provider_account_authentication_kind = Some("subscription_key".to_owned());
+        command.endpoint = "/v1/chat/completions".to_owned();
+        command.client_transport = "http_sse".to_owned();
+        command.billing = Some(UsageBilling::Calculated(Box::new(
+            CalculatedBillingBreakdown {
+                long_context_billing_applied: false,
+                custom_multiplier_bps: 10_000,
+                image: None,
+                input_amount: usd("0.0000007500"),
+                output_amount: usd("0.0000120000"),
+                cache_read_amount: usd("0"),
+                cache_write_amount: usd("0"),
+                standard_amount: usd("0.0000127500"),
+                total_amount: usd("0.0000127500"),
+                input_price_per_million: usd("0.15"),
+                output_price_per_million: usd("0.6"),
+                cache_read_price_per_million: usd("0.003"),
+                cache_write_price_per_million: usd("0.15"),
+                service_tier: None,
+                multiplier_percent: 100,
+            },
+        )));
+        command.independent_request = true;
+        records.push(command);
         records[0].quota_credits_used = true;
     }
     let response = observability::router::<AdminTestState>()
@@ -1252,6 +1282,16 @@ async fn usage_route_projects_request_facts_and_billing() {
 
     assert_eq!(value["data"]["items"][0]["quotaCreditsUsed"], true);
     assert_eq!(value["data"]["items"][3]["quotaCreditsUsed"], false);
+    let command = &value["data"]["items"][6];
+    assert_eq!(command["authenticationKind"], "subscription_key");
+    assert_eq!(command["accountPlanTypeDisplay"], "GOAT");
+    assert_eq!(command["independentRequest"], true);
+    assert_eq!(command["firstTokenLatencyMs"], 20);
+    assert_eq!(command["billing"]["totalAmountDisplay"], "$0.00001275");
+    assert_eq!(command["billing"]["inputAmountDisplay"], "$0.00000075");
+    assert_eq!(command["billing"]["outputAmountDisplay"], "$0.000012");
+    assert_eq!(command["billing"]["cacheReadAmountDisplay"], "$0");
+    assert_eq!(value["data"]["items"][0]["independentRequest"], false);
     assert!(value["data"]["items"][0].get("rateLimitHeaders").is_none());
     assert_eq!(value["data"]["items"][5]["accountPlanType"], "g1-pro-tier");
     assert_eq!(

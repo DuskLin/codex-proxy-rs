@@ -273,6 +273,19 @@ impl GenerationEndpoint {
             .map_err(|_| ResponseEncodeError::Serialization);
         }
         if self == Self::Responses {
+            // 原生非流式 Responses 已返回完整文档，无需再聚合 SSE 终态
+            if let [event] = events
+                && let Some(wire) = event
+                    .wire_event()
+                    .filter(|wire| wire.protocol() == self.wire())
+                && let Some(raw) = wire.raw_json_body()
+                && event
+                    .canonical_facts()
+                    .iter()
+                    .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_)))
+            {
+                return Ok(raw.to_vec());
+            }
             return serde_json::to_vec(&crate::data_plane::responses::response::collect_response(
                 events,
             )?)

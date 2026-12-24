@@ -238,9 +238,15 @@ export function quotaWindowDetails(window: AccountQuotaWindow) {
   const quotaValueDisplay = window.amount && window.usedPercent === null
     ? window.amount.totalDisplay
     : window.usedPercentDisplay
+  const allowanceDisplay = window.key.startsWith('commandcode:')
+    && window.amount?.totalDisplay
+    && window.amount.totalDisplay !== '∞'
+    ? window.amount.totalDisplay
+    : null
   return {
     stale: window.stale,
     observationDisplay,
+    allowanceDisplay,
     quotaValueDisplay,
     ariaValueText: window.stale && observationDisplay
       ? `${quotaValueDisplay} · ${observationDisplay}`
@@ -332,6 +338,9 @@ const quotaWindowPeriods = [
 ]
 
 export function quotaWindowLabel(window: AccountQuotaWindow, includeLimitName = true) {
+  if (window.key === 'commandcode:monthly')
+    return t('accounts.quota.windows.total')
+
   const seconds = window.windowSeconds
   // 沿用 Codex 官方的显示时长容差；仅决定文案，不改变后端窗口归属或额度判定。
   const period = seconds === null

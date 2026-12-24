@@ -278,6 +278,7 @@ pub struct AccountConnectionUpdateRequest {
     pub base_url: Option<String>,
     pub transport: Option<String>,
     pub api_key: Option<String>,
+    pub allow_independent_requests: Option<bool>,
 }
 
 impl AccountConnectionUpdateRequest {
@@ -322,6 +323,9 @@ impl AccountConnectionUpdateRequest {
         }
         if let Some(key) = self.api_key {
             material.insert("api_key".to_owned(), Value::String(key));
+        }
+        if let Some(allow) = self.allow_independent_requests {
+            material.insert("allow_independent_requests".to_owned(), Value::Bool(allow));
         }
         ProviderDocument::new(OpaqueProviderData::new(material))
     }

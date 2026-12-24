@@ -177,6 +177,7 @@ fn usage_record() -> UsageListRecord {
         reasoning_preset: Some("private-sentinel".to_owned()),
         subagent_kind: Some("private-sentinel".to_owned()),
         compact: false,
+        independent_request: true,
         started_at: Utc::now(),
     }
 }

@@ -71,6 +71,16 @@ const currentUsageTextClass = computed(() => currentUsageWindow.value
   ? quotaWindowPresentation(currentUsageWindow.value, '2px').percentTextClass
   : 'text-z-text-quaternary')
 const additionalEntryCount = computed(() => Math.max(summaryEntries.value.length - 1, 0))
+// 没有额度桶名称的窗口各自成组，浮层仍要一起展示，列表继续只摘要第一组
+const detailWindows = computed(() => {
+  const selected = recentUsageEntry.value
+  return [
+    ...(selected?.windows ?? []),
+    ...summaryEntries.value
+      .filter(entry => entry !== selected && !entry.label)
+      .flatMap(entry => entry.windows),
+  ]
+})
 </script>
 
 <template>
@@ -147,7 +157,7 @@ const additionalEntryCount = computed(() => Math.max(summaryEntries.value.length
             </button>
           </template>
 
-          <AccountQuotaWindowDetails :label="detailHeading" :windows="windows" />
+          <AccountQuotaWindowDetails :label="detailHeading" :windows="detailWindows" />
         </ZPopover>
         <AccountCapacityIndicator
           :capacity="account.capacity" class="z-1 col-start-2 row-start-1 self-start"

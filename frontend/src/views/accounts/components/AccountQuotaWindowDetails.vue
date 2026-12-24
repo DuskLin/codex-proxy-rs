@@ -98,7 +98,7 @@ function quotaWindowCode(windowSeconds: number | null, role: AccountQuotaWindow[
             class="font-mono text-z-xs leading-none font-heavy tabular-nums"
             :class="item.local ? 'text-z-text' : item.percentTextClass"
           >
-            {{ item.local ? t('accounts.quota.requestCount', { requestDisplay: item.requestDisplay }) : item.quotaValueDisplay }}
+            {{ item.local ? t('accounts.quota.requestCount', { requestDisplay: item.requestDisplay }) : (item.allowanceDisplay ?? item.quotaValueDisplay) }}
           </strong>
         </div>
 

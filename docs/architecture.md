@@ -15,7 +15,7 @@ HTTP 字段见[接口文档](api.md)，部署参数见[部署文档](../deploy/R
 
 ## 1. 系统定位
 
-Codex Proxy RS 是单进程、单副本的多 Provider AI 网关，提供模型数据面、管理员控制面和 Key 持有者的用量查询。组合根注册 OpenAI、xAI、Antigravity 三个内置 Provider，插件可通过已声明的能力参与请求与管理流程
+Codex Proxy RS 是单进程、单副本的多 Provider AI 网关，提供模型数据面、管理员控制面和 Key 持有者的用量查询。组合根注册 OpenAI、xAI、Antigravity 和 Command Code 四个内置 Provider，插件可通过已声明的能力参与请求与管理流程
 
 客户端使用的协议、登录方式与实际发送请求的上游分别由下列模块解释。Client Key 通过账号分组限定授权范围，网关没有独立的 Provider Instance 层
 
@@ -72,6 +72,7 @@ flowchart TB
 | `providers/openai` | OpenAI Codex OAuth、API Key 凭据、账号选择、目录、额度和 Responses/Messages/Images/Search、视频和 Live 传输 |
 | `providers/xai` | xAI OAuth session、API Key、账号选择、目录、额度和原生 Responses 传输 |
 | `providers/antigravity` | 个人账号 OAuth、GenAI API Key 与凭据文件、体验与模型目录、套餐和模型分组额度、原生生成与人工计费，以及 Desktop／CLI 发布资料和请求身份 |
+| `providers/commandcode` | Command Code 订阅密钥、套餐与额度投影、订阅密钥读取的模型目录，以及 Responses、Chat Completions、Messages 直连 |
 | `frontend` | Vue 管理端与 Key 用量页，仅通过各自身份允许的控制面 API 访问状态 |
 | 独立仓库 `codex-proxy-ui` | 管理端与插件页面共用的 Vue 基础组件、纯主题算法和样式，不依赖宿主业务状态、路由或 API |
 | 独立仓库 `codex-proxy-plugins` | 官方维护综合示例，依赖公开 SDK，Rust 处理器和已构建页面合成一个可安装包，不随宿主构建发版 |
@@ -400,7 +401,7 @@ Core 独占路由、重试、交付事实与结算，只理解 `Operation`、能
 不读取 Provider SDK 类型。Provider 独占 credential schema、OAuth、账号选择、模型目录、额度投影、上游身份与 transport，
 负责选中账号的协议适配、隐私规则解释与执行，以及账号隔离
 
-三个内置 Provider 分别在各自的 `lib.rs` 构造 `ProviderBundle`。组合根从这一组 Bundle 注册执行器、管理端口和后台任务。共同职责使用一致目录：
+四个内置 Provider 分别在各自的 `lib.rs` 构造 `ProviderBundle`。组合根从这一组 Bundle 注册执行器、管理端口和后台任务。共同职责使用一致目录：
 
 | 目录 | 职责 |
 | --- | --- |
@@ -478,6 +479,7 @@ Provider 在选定账号后验证认证方式、套餐、协议和传输资格�
 | OpenAI Messages | 使用所选 API Key 的认证与 Anthropic 协议头，原生 SSE 透传并旁路采集用量和终态。输入计数由 Provider 选择原生计数或本地 tokenizer，本地路径不产生上游发送或生成费用。见 [Messages 输入计数](api.md#messages-输入计数) |
 | OpenAI 平台端点 | Images、standalone Search、视频与 Live 由约定该平台的入口发起。图片模型从图片请求取值，按账号模型政策检查，attempt 改写后再校验。模型无需出现在文本目录中。[视频直传与读取](api.md#视频直传与读取)由客户端直传文件。视频文件和 Live 通话的归属由 Provider 通过[会话亲和存储](#原生续接与会话亲和)共享。见 [Provider 自有操作](api.md#provider-自有操作) |
 | xAI Responses | HTTP/SSE 保留原始响应，由 Provider 旁路提取用量、费用及时间。Chat 从原始事件直接转换。认证、会话、TLS 与出站协议由 xAI transport 处理，原生续接见[原生续接与会话亲和](#原生续接与会话亲和) |
+| Command Code | 按模型声明的端点直连 Chat Completions、Responses 或 Messages。Provider 识别会话并保存所选账号的套餐和认证快照。非流式 JSON 随同一次交付携带开始、用量和终态，SSE 逐帧采集首字与累计用量，终态按实际发送模型估算费用。见[请求耗时与上游性能](api.md#请求耗时与上游性能) |
 
 API 与 `gateway-protocol/http` 分别持有入站业务头和通用 HTTP 规则，Provider 解释上游身份、下游环境及兼容条件。OpenAI 的 `compat` 模块处理有依据的客户端适配和上游缺陷补偿，不持有连接或会话。临时补偿须注明依据、范围和移除条件
 
@@ -730,6 +732,7 @@ Provider 发布模型、协议、操作与来源账号。Core 从当前快照取
 | OpenAI | PostgreSQL 保存账号最近成功的目录、凭据版本、观测时间和 ETag。启动可复用相同正文并保留独立归属。只更新 OAuth Cookie 时，当前套餐的已确认目录随凭据版本结转；令牌轮换或套餐不匹配不结转。确认已有 ETag 可续期，新 ETag 或缺失目录触发后台查询。失败按账号凭据和套餐退避。原生 Responses 核对账号目录，管理员明确放行的账号白名单模型可交上游验证 |
 | xAI | OAuth 按套餐读取目录，API Key 按账号和凭据版本隔离。同名模型合并只保留各来源一致的元数据，选号仍核对账号目录。缺少对应目录时可交上游验证 |
 | Antigravity | OAuth 从 AICode 的 experience 目录发现模型、推理分组和搜索目标，API Key 从配置的 GenAI 目录取得模型和方法。同名模型由账号 A 提供生成、账号 B 提供计数时，只能使用 A 的 Key 只获得生成能力 |
+| Command Code | 用订阅密钥读取 `/provider/v1/models`，由 `supported_endpoints` 声明模型和支持的协议。尚未导入账号时目录为空。账号导入时核验订阅身份。实际套餐权限由上游请求验证 |
 
 OpenAI 解析或恢复原生目录时按档位缓存 Daybreak 模型集合，随账号目录的凭据版本、套餐与刷新结果一起更新。Core 只选择声明相应原生能力的候选。Provider 在评分和租约前按账号与实际模型复核，管理端从相同快照读取资格。Core 在公开模型映射后按冻结的路由能力与适配器绑定过滤档位来源，API 将可用档位写入原生目录
 

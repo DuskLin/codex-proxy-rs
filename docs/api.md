@@ -1531,7 +1531,7 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 | 核对用量与状态 | [用量窗口](#账号用量窗口) · [额度与预热](#额度桶与预热) · [恢复条件](#额度刷新与恢复条件) · [预测](#周月额度预测) · [个人信息](#账号个人信息) · [重置卡](#主动额度重置卡) |
 
 各平台通过同一组账号路由操作，`provider` 使用 Provider ID，
-内置值为 `openai`、`xai`、`antigravity`；操作可用性由平台实现与账号认证类型决定
+内置值为 `openai`、`xai`、`antigravity`、`commandcode`；操作可用性由平台实现与账号认证类型决定
 
 | 方法 | 路由 | 主要 query/body | 说明 |
 | --- | --- | --- | --- |
@@ -1593,7 +1593,7 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 
 账号列表支持以下稳定值：
 
-- `provider`: `openai`、`xai` 或 `antigravity`，省略或空值表示不过滤
+- `provider`: `openai`、`xai`、`antigravity` 或 `commandcode`，省略或空值表示不过滤
 - `groupId`: 分组 ID、`ungrouped`，或省略以不过滤
 - `status`: `normal`、`quota_paused`、`quota_exhausted`、`rate_limited`、`disabled`、`error`
 - `sortBy`: `name`（显示名称，缺失时依次使用邮箱、上游账号 ID、本地 ID）、`status`、`planType`、`usage`、`groups`、`lastUsedAt`、`expiresAt`
@@ -2045,6 +2045,7 @@ OAuth 等待回调期间允许修改代理。提交时若代理已删除、停�
 - xAI 批量导入逐条独立校验：失败条目跳过并记录日志，不中断其余条目，仅当没有任何条目成功时整个导入才报错
 - xAI 接受 `authentication_kind: "api_key"` 的独立凭据，使用 Responses 上游；可与 OAuth 账号并存
 - Antigravity 接受单个 API Key 文档或[CPR 账号文件](#cpr-账号文件)，文件可包含 OAuth 与 API Key 账号；OAuth 使用内置注册验证 refresh token 与 Google 身份，文件中的身份、套餐及权限只作历史记录
+- [Command Code 订阅账号](#command-code-订阅账号)接受单个订阅密钥文档、`accounts` 数组或 CPR 账号文件
 - OAuth 导入由目标 Provider 完成必要的 token exchange 或身份投影。API Key 导入校验凭据格式与地址，不调用 OAuth 或 ChatGPT 身份接口；可用性由模型目录和连接测试验证
 
 #### API Key 账号
@@ -2105,6 +2106,38 @@ OpenAI Responses API Key 账号与 OAuth 共用 Responses、Images 和 standalon
 Messages API Key 账号支持原生生成与输入计数，通过直接转换承接 Chat 入站；不提供 Images、standalone Search、Live 或 Responses 原生续接能力。
 模型目录、连接测试和本地用量统计可用；OAuth 刷新/重新授权、ChatGPT 额度、个人资料、订阅和重置卡不适用。
 客户端的 `image_generation` 和 `X-OpenAI-Actor-Authorization` 声明不改变账号的实际能力。
+
+#### Command Code 订阅账号
+
+导入时指定 `provider: "commandcode"`，在 `data` 中提供 `authentication_kind: "subscription_key"` 和 `api_key`。
+可选 `allow_independent_requests` 默认为 `false`。上游固定为 `https://api.commandcode.ai`，不接受自定义 `base_url`。
+导入时核验用户、组织和订阅，只接受有效的 GOAT、Pro、Max、Ultra 或 Team 订阅。同一用户和组织重复导入会更新已有账号
+
+模型目录的 `supported_endpoints` 决定每个模型可用的接口。网关支持原生 `/v1/chat/completions`、
+`/v1/responses` 和 `/v1/messages` 的 JSON 与 SSE 响应。实际模型权限以平台返回结果为准
+
+5 小时和 7 天额度取自 `windowLimits`。网关根据套餐目录和官方 credits 返回的月余额、附加余额计算总额度。
+GOAT、Pro、Pro v1、Max、Ultra 和 Teams Pro 的基础额度分别为 70、30、80、150、300 和 40 美元。
+总额度取基础额度和月余额中的较大值，再加上附加余额。已用金额等于总额度减去月余额和附加余额。
+订阅状态为 `active` 或已保存观测缺少状态时可计算总额度，缺少套餐基准或月余额时不展示该窗口
+
+网关将会话标识放入出站的 `CommandCode-Session-Id` 请求头。同一对话应复用同一个值，新对话应更换。
+会话标识接受 1 到 256 个可打印 ASCII 字符。网关跳过空白、`null` 和 `undefined`，优先读取 `CommandCode-Session-Id`。
+其他可识别的来源见下表。
+
+| 客户端 | 会话来源 |
+| --- | --- |
+| Claude Code | `x-claude-code-session-id` 或 Messages 正文 `metadata.user_id` 中的会话 |
+| Codex | `session-id`、`session_id` 或 turn metadata 中的会话 |
+| DeepSeek Harness | `x-deepseek-harness-session-id` |
+| Pi | Responses 默认发送 `session-id`。Chat Completions 和 Messages 需在模型配置开启 `sendSessionAffinityHeaders` 才发送 `x-session-affinity` |
+| ZCode | `x-session-id`、`x-opencode-session` |
+| Kimi Code | 正文 `prompt_cache_key` 或 Messages 正文以 `session_` 开头的 `metadata.user_id` |
+| Grok Build | `x-grok-session-id` |
+| Goose | `agent-session-id` |
+
+普通用户标识和 `x-client-request-id` 不作为会话。没有有效会话的请求只会分配给允许独立请求的账号，
+网关为这次逻辑请求生成稳定的会话标识。连接测试自行携带测试会话，不依赖该开关
 
 #### 批量导入 AT 与 RT
 
@@ -3230,12 +3263,19 @@ Antigravity 支持 `standard`、`long_standard`、`image`。Gemini 2.5 Pro 在�
 输入已包含缓存，输出已包含思考 Token，不重复计费；含音视频或缺少必要模态计数、无法拆分异价缓存时费用未知。
 JSON 或 SSE 完整结束后按最终累计用量保存一次费用快照
 
+Command Code 按实际发送的模型 ID 和 [Provider API 参考价](https://commandcode.ai/docs/resources/pricing-limits)估算。
+支持 `standard` 和 `long_standard`，只有超过对应模型的输入阈值才使用长上下文价。
+内置分时模型按请求开始时间选价，例如 `deepseek/deepseek-v4.1-flash` 在周一至周五
+UTC 01:00–04:00、06:00–10:00 使用高峰价，含开始时间、不含结束时间。手动覆盖对应档位后固定使用配置单价。
+缓存读写从普通输入中扣除，推理已计入输出。用量不完整、模型未定价或发生缓存写入但缺少写入价时，费用保留未知。
+本地估价与订阅额度分别记录，实际扣款以平台账单为准
+
 #### 倍率与批量更新
 
 `multiplierBps` 为 0～1000000 的整数，10000 表示 1 倍、0 表示本地估算为零，最大 100 倍。
 它作用于本地费用及对应明细，独立于服务档位；缺少计价依据的请求即使倍率为零仍然是费用未知
 
-`provider` 使用 `GET` 的 `defaults` 返回的已注册 Provider ID，包括 `openai`、`xai` 和 `antigravity`；
+`provider` 使用 `GET` 的 `defaults` 返回的已注册 Provider ID，包括 `openai`、`xai`、`antigravity` 和 `commandcode`。
 没有内置价目的 Provider 返回空对象，仍可添加人工标准价。
 `models` 为 1～500 个模型 ID，每个 ID 为
 1～128 字节且不含空白、控制字符。`change` 为以下形式之一：
@@ -3748,6 +3788,7 @@ Client Key 的频率、并发和费用预算限制分别为 `key_rate_limited`�
 #### 账号与密钥快照
 
 使用记录列表和错误排查列表的 `accountPlanType` / `accountPlanTypeDisplay` 来自记录保存的账号订阅快照。
+Command Code 同时保存所选账号的套餐显示名和认证类型，缺少快照时不按当前账号信息补写。
 Antigravity 在请求时记录已观测到的官方 `tierDisplayName`，缺少描述时为 `null`，不根据历史等级 ID 补写套餐名称
 账号维度诊断按账号 ID 分组，`name` 依次取最近请求快照的账号名称、邮箱和账号 ID，`accountEmail` 返回快照邮箱，其他维度为 `null`。
 账号维度诊断使用该账号最近请求的订阅快照，并通过 `authenticationKind` 返回同一请求的认证类型快照；未保存的字段为 `null`，非账号维度的认证类型为 `null`
@@ -3799,6 +3840,9 @@ Antigravity 在请求时记录已观测到的官方 `tierDisplayName`，缺少�
 缺少 `metric`、选择其他卡片的指标或传入未知指标均返回 `400`
 
 ### 记录范围与统计口径
+
+仅在网关为 Command Code 业务请求生成会话标识时，管理端列表的 `independentRequest` 和详情的 `metadata.independentRequest` 才为 `true`。
+客户端已提供有效会话时，即使账号允许独立请求也不会标记。Key 用量接口不返回该标记
 
 管理端请求列表与首页最近请求的 `quotaCreditsUsed` 根据历史响应判断。OpenAI 成功推理的活动额度桶明确耗尽、禁止继续使用套餐且点数可用时标记为 `true`。预热、失败或缺少依据时为 `false`。该标记不提供单次扣点金额
 
@@ -3861,6 +3905,8 @@ Messages 推理强度取请求顶层 `output_config.effort` 的非空字符串�
 OpenAI Responses 在 HTTP SSE 收到首个非空且非 `[DONE]` 的 `data` 载荷、
 或 WebSocket 收到首个非空响应消息时记录首字，不要求实际输出内容；
 xAI 采用首个非空文本、推理或工具参数输出。对应事件缺失时保留未知，不用其他事件补齐首字。
+Command Code 流式响应以首次观察到非空正文、推理内容或工具调用为准，跳过心跳、角色和空增量。
+非流式响应只能记录收到含输出的完整 JSON 的时间，无法据此推断上游开始生成的时间。
 请求级首字统一通过 `firstTokenLatencyMs` 返回，由前端格式化。
 `latencyDetails` 的首事件、首推理和首正文时间也使用请求级起点，首推理与首正文仍要求实际内容，
 连接、响应头等传输阶段耗时独立计量，不能直接相加作为总耗时
@@ -4015,6 +4061,9 @@ OAuth 字段依据 CPR 导出结构及官方 Codex `TokenData`，不按 `token /
 内置 Provider 的本地费用估算按实际发送给上游的请求模型（`upstreamModel`）查价，结合响应中的实际
 用量计算；客户端请求 A、路由后发送 B 时按 B 计价，响应返回 C 不改变计价模型。实际发送模型缺少
 定价时不估算，也不借用响应模型的价格。Provider 明确上报的已计费金额仍优先于本地估算
+
+请求记录的 `billing` 总额和明细在正金额小于 0.0001 USD 时保留有效小数，最多十位。
+零费用显示为 `$0`，缺少计价依据时不按零处理
 
 xAI 的 `cost_in_usd_ticks=0` 表示上游没有报告费用，不证明请求免费；正数才作为上游账单。
 未报告时，只有已知价格且能覆盖本次费用的请求才使用本地估算，未知价格或无法覆盖的托管工具费用保持未知。

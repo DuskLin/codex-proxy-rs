@@ -126,6 +126,7 @@ export interface UsageListRecord extends UsageErrorFacts {
   reasoningPreset: string | null
   subagentKind: string | null
   compact: boolean
+  independentRequest?: boolean
   tokenDetails: UsageTokenDetails
   billing: UsageBilling | null
   latencyDetails: UsageLatencyDetails

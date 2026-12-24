@@ -211,6 +211,7 @@
         "daily": "Daily limit",
         "weekly": "Weekly limit",
         "monthly": "Monthly limit",
+        "total": "Total limit",
         "annual": "Annual limit",
         "primary": "Primary limit",
         "secondary": "Secondary limit",
@@ -291,6 +292,7 @@
       "apiPrefix": "API prefix",
       "apiKeyPlaceholder": "Leave blank to keep the current key",
       "enterUpstreamKey": "Enter the upstream key",
+      "allowIndependentRequests": "Allow independent requests",
       "protocolLabel": "Upstream protocol",
       "transportLabel": "Transport",
       "validation": {
@@ -507,6 +509,7 @@
       "packageDescription": "Paste or upload a CPR account package to import accounts from multiple providers",
       "oauthDescription": "Import a {label} account through browser authorization",
       "apiKeyDescription": "Connect a {label} upstream using an API key",
+      "subscriptionKeyDescription": "Connect a {label} upstream using a subscription key",
       "pasteAccessTokenLineByLineIf": "Paste one access token per line (automatic renewal requires a refresh token)",
       "refreshTokenDescription": "Paste one refresh token per line, access tokens are obtained automatically during import",
       "accountSettings": "Account settings",

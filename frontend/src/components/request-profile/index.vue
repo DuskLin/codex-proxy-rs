@@ -8,6 +8,7 @@ import { useI18n } from 'vue-i18n'
 import ProviderSelect from '@/components/ProviderSelect.vue'
 import AntigravityRequestProfileEditor from '@/providers/antigravity/request-profile/AntigravityRequestProfileEditor.vue'
 import { PROVIDER_IDS } from '@/providers/catalog'
+import CommandCodeRequestProfileEditor from '@/providers/commandcode/request-profile/CommandCodeRequestProfileEditor.vue'
 import OpenAiRequestProfileEditor from '@/providers/openai/request-profile/OpenAiRequestProfileEditor.vue'
 import XaiRequestProfileEditor from '@/providers/xai/request-profile/XaiRequestProfileEditor.vue'
 
@@ -27,6 +28,7 @@ const editors: Record<BuiltinProvider, Component> = {
   openai: OpenAiRequestProfileEditor,
   xai: XaiRequestProfileEditor,
   antigravity: AntigravityRequestProfileEditor,
+  commandcode: CommandCodeRequestProfileEditor,
 }
 
 const { t } = useI18n({ useScope: 'global' })

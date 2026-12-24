@@ -98,7 +98,8 @@
       "valueLabel": "Request detail filter value"
     },
     "route": {
-      "compressionRequest": "Compression request"
+      "compressionRequest": "Compression request",
+      "independentRequest": "Independent request"
     },
     "tokens": {
       "enterToken": "Uncached input tokens",

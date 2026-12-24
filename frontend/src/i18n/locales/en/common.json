@@ -121,6 +121,7 @@
       "createdAt": "Created",
       "baseUrl": "Base URL",
       "apiKey": "API key",
+      "subscriptionKey": "Subscription key",
       "build": "Build"
     },
     "language": "Language",

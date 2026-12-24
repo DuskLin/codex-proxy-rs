@@ -2564,6 +2564,24 @@ async fn buffered_response_commits_only_after_complete_json_is_encoded() {
 }
 
 #[tokio::test]
+async fn buffered_native_response_preserves_the_original_json_document() {
+    let trace = Arc::new(Trace::default());
+    let raw = Bytes::from_static(br#"{ "id":"resp_test", "status":"completed", "object":"response", "output":[], "extension":true }"#);
+    let event = ProviderEvent::canonical_with_wire(
+        vec![started(), completed()],
+        ProtocolWireEvent::raw_json("openai", raw.clone()).unwrap(),
+    );
+    let session = FakeSession::buffered_provider(Arc::clone(&trace), vec![event]);
+    let response = execute_session(Box::new(session), false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), usize::MAX).await.unwrap(),
+        raw
+    );
+    assert_eq!(trace.snapshot(), vec!["collect", "commit"]);
+}
+
+#[tokio::test]
 async fn buffered_response_collects_completed_output_items_without_rewriting_streams() {
     let message = json!({
         "id": "msg_test", "type": "message", "role": "assistant", "status": "completed",
