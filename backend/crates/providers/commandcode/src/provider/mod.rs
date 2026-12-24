@@ -1,19 +1,24 @@
 //! Command Code 推理执行、目录与后台额度刷新
 
 mod execute;
+mod feedback;
+mod selection;
 mod workers;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use gateway_admin::ports::provider::ProviderBundle;
-use gateway_core::account::{AccountHistorySnapshot, ProviderAccountStore};
+use gateway_core::account::{AccountHistorySnapshot, ProviderAccountId, ProviderAccountStore};
+use gateway_core::concurrency::ConcurrencyWaitQueue;
 use gateway_core::engine::AttemptContext;
 use gateway_core::engine::provider::{
     Provider, ProviderCallMetadata, ProviderRequest, ProviderStream,
 };
 use gateway_core::error::{ProviderError, ProviderErrorKind};
-use gateway_core::provider_ports::{ProviderLeasePort, ProviderStorePorts};
+use gateway_core::provider_ports::{
+    ProviderCooldownPort, ProviderLeasePort, ProviderSessionAffinityPort, ProviderStorePorts,
+};
 use gateway_core::routing::{ProviderCatalogGeneration, ProviderModelCapabilities};
 use gateway_core::upstream::UpstreamSendState;
 
@@ -29,6 +34,9 @@ pub async fn initialize(
     let provider = Arc::new(CommandCodeProvider {
         accounts: Arc::clone(&accounts),
         leases: ports.leases(),
+        cooldowns: ports.cooldowns(),
+        session_affinity: ports.session_affinity(),
+        waiting: Default::default(),
         catalog: Arc::clone(&catalog),
     });
     let admin =
@@ -43,6 +51,9 @@ pub async fn initialize(
 
 pub(crate) struct CommandCodeProvider {
     pub(crate) accounts: Arc<dyn ProviderAccountStore>,
+    cooldowns: Arc<dyn ProviderCooldownPort>,
+    session_affinity: Arc<dyn ProviderSessionAffinityPort>,
+    waiting: ConcurrencyWaitQueue<ProviderAccountId>,
     pub(crate) leases: Arc<dyn ProviderLeasePort>,
     pub(crate) catalog: Arc<CatalogCache>,
 }

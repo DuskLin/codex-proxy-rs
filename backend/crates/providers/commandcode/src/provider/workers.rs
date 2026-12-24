@@ -20,7 +20,7 @@ pub(super) fn contributions(
 ) -> Result<Vec<WorkerContribution>, WorkerDefinitionError> {
     let id = WorkerId::try_new(WorkerKind::QuotaCatalogHealth, PROVIDER_NAME)?;
     let schedule = WorkerSchedule::try_new(
-        Duration::from_secs(5 * 60),
+        crate::credential::REFRESH_INTERVAL,
         Duration::from_secs(1),
         Duration::from_secs(60),
         Duration::from_secs(15 * 60),

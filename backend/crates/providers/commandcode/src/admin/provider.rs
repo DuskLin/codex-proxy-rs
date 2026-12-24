@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use chrono::Utc;
 use gateway_admin::model::observability::DashboardWireProfile;
 use gateway_admin::model::{
     accounts::ProviderAccountCapabilities,
@@ -22,7 +21,7 @@ use gateway_admin::model::{
 use gateway_admin::ports::provider::{ProviderAdmin, ProviderAdminError, ProviderAdminErrorKind};
 use gateway_core::account::{
     OpaqueProviderData, PlaintextCredential, ProviderAccountId, ProviderAccountStore,
-    QuotaObservation, QuotaState,
+    QuotaObservation, QuotaWriteOutcome,
 };
 use gateway_core::operation::Operation;
 use gateway_core::routing::{ProviderKind, UpstreamModelId};
@@ -325,18 +324,23 @@ impl CommandCodeAdmin {
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<ProviderQuota, ProviderAdminError> {
-        let stored = self
-            .accounts
+        let Some(observation) = Self::stored_quota(self.accounts.as_ref(), account_id).await?
+        else {
+            return Ok(ProviderQuota::default());
+        };
+        Ok(project_observation(&observation))
+    }
+
+    async fn stored_quota(
+        accounts: &dyn ProviderAccountStore,
+        account_id: &ProviderAccountId,
+    ) -> Result<Option<QuotaObservation>, ProviderAdminError> {
+        Ok(accounts
             .get_quotas(std::slice::from_ref(account_id))
             .await
-            .map_err(|_| unavailable())?;
-        let Some(observation) = stored.into_iter().next() else {
-            return Ok(ProviderQuota::default());
-        };
-        let Some(snapshot) = snapshot_from_document(observation.quota.expose_to_provider()) else {
-            return Ok(ProviderQuota::default());
-        };
-        Ok(project_quota(&snapshot, Utc::now()))
+            .map_err(|_| unavailable())?
+            .into_iter()
+            .next())
     }
 
     pub(crate) async fn refresh_account_quota(
@@ -356,6 +360,7 @@ impl CommandCodeAdmin {
             &format!("{API_ORIGIN}/v1/billing/subscriptions"),
             org.as_deref(),
         );
+        let observed_at = SystemTime::now();
         let credits = http
             .get_json(&credits_url, &material.api_key)
             .await
@@ -365,7 +370,11 @@ impl CommandCodeAdmin {
             .await
             .ok();
         let snapshot = snapshot_from_upstream(&credits, subscription.as_ref());
-        let observed_at = SystemTime::now();
+        let state = snapshot.access_state(observed_at, current.account.auto_use_quota_credits());
+        // 缺失额度字段的响应不能解除之前确认的限制
+        if state.access() == gateway_core::account::QuotaAccessState::Unknown {
+            return Err(unavailable());
+        }
         let observation = QuotaObservation {
             merge_base: None,
             quota_pause: None,
@@ -375,14 +384,32 @@ impl CommandCodeAdmin {
             quota: OpaqueProviderData::new(snapshot_document(&snapshot)),
             plan_type: snapshot.plan_id.clone(),
             observed_at,
-            state: QuotaState::allowed(observed_at),
+            state,
         };
-        accounts
+        if accounts
             .compare_and_swap_quota(observation)
             .await
-            .map_err(|_| unavailable())?;
-        Ok(project_quota(&snapshot, Utc::now()))
+            .map_err(|_| unavailable())?
+            == QuotaWriteOutcome::Conflict
+        {
+            // 并发刷新可能已写入同一凭据的新观测，迟到结果沿用获胜快照
+            let latest = Self::stored_quota(accounts, account_id)
+                .await?
+                .filter(|saved| {
+                    saved.expected_revision == current.account.revision()
+                        && saved.observed_at >= observed_at
+                })
+                .ok_or_else(unavailable)?;
+            return Ok(project_observation(&latest));
+        }
+        Ok(project_quota(&snapshot, observed_at.into()))
     }
+}
+
+fn project_observation(observation: &QuotaObservation) -> ProviderQuota {
+    snapshot_from_document(observation.quota.expose_to_provider())
+        .map(|snapshot| project_quota(&snapshot, observation.observed_at.into()))
+        .unwrap_or_default()
 }
 
 fn snapshot_document(snapshot: &QuotaSnapshot) -> serde_json::Map<String, serde_json::Value> {
