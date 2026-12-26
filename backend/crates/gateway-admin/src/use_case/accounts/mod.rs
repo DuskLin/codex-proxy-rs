@@ -124,6 +124,23 @@ pub trait AccountsService: Send + Sync {
         account_id: &ProviderAccountId,
     ) -> Result<AccountQuotaForecastReport, AdminError>;
 
+    async fn devices(
+        &self,
+        _account_id: &ProviderAccountId,
+    ) -> Result<crate::model::account_devices::AccountDevices, AdminError> {
+        Err(AdminError::invalid("该服务商不支持登录设备管理"))
+    }
+
+    async fn sign_out_devices(
+        &self,
+        _context: &MutationContext,
+        _account_id: &ProviderAccountId,
+        _version: &str,
+        _operation: crate::model::account_devices::DeviceSignOut,
+    ) -> Result<crate::model::account_devices::DeviceSignOutResult, AdminError> {
+        Err(AdminError::invalid("该服务商不支持登录设备管理"))
+    }
+
     async fn personal_info(
         &self,
         _account_id: &ProviderAccountId,
@@ -1208,6 +1225,31 @@ impl AccountsService for DefaultAccountsService {
         })
     }
 
+    async fn devices(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<crate::model::account_devices::AccountDevices, AdminError> {
+        let (_, provider) = self.provider_for_account(account_id).await?;
+        provider
+            .devices(account_id)
+            .await
+            .map_err(|error| map_provider_error(error, "provider devices"))
+    }
+
+    async fn sign_out_devices(
+        &self,
+        _context: &MutationContext,
+        account_id: &ProviderAccountId,
+        version: &str,
+        operation: crate::model::account_devices::DeviceSignOut,
+    ) -> Result<crate::model::account_devices::DeviceSignOutResult, AdminError> {
+        let (_, provider) = self.provider_for_account(account_id).await?;
+        provider
+            .sign_out_devices(account_id, version, operation)
+            .await
+            .map_err(|error| map_provider_error(error, "provider device sign out"))
+    }
+
     async fn personal_info(
         &self,
         account_id: &ProviderAccountId,
@@ -1478,12 +1520,20 @@ fn quota_usage_window(
     account_id: &str,
     window: &ProviderQuotaWindow,
 ) -> Option<AccountUsageWindowQuery> {
+    let (mut start, reset_at) = window.observed_bounds()?;
     let models = match &window.local_usage_attribution {
         QuotaLocalUsageAttribution::AccountWide => None,
-        QuotaLocalUsageAttribution::Models(ids) => Some(ids.clone()),
+        QuotaLocalUsageAttribution::Models(group) => {
+            if reset_at <= Utc::now() {
+                return None;
+            }
+            if let Some(since) = group.usage_since {
+                start = start.max(since);
+            }
+            Some(group.ids.clone())
+        }
         QuotaLocalUsageAttribution::Unavailable => return None,
     };
-    let (start, reset_at) = window.observed_bounds()?;
     let range = TimeRange::new(start, reset_at).ok()?;
     // 上游百分比以该 reset 边界定义；以当前时间回推会让本地 Token 属于另一窗口
     Some(AccountUsageWindowQuery {

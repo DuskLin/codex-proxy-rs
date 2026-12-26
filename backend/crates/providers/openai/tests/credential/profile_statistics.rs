@@ -11,7 +11,7 @@ use serde_json::json;
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::support::{MemoryAccountStore, profile, secret};
+use crate::support::{MemoryAccountStore, fedramp_secret, profile, secret};
 
 #[tokio::test]
 async fn profile_subscription_and_avatar_follow_global_identity_changes() {
@@ -46,8 +46,16 @@ async fn profile_subscription_and_avatar_follow_global_identity_changes() {
         server.uri(),
         policy.clone(),
     );
-    for os in ["27.0.1", "27.0.2"] {
-        let ua = format!("codex_cli_rs/0.170.0 (Mac OS {os}; arm64) global-test");
+    for (ua, desktop) in [
+        (
+            "Codex Desktop/0.170.0 (Mac OS 27.0.1; arm64) global-test",
+            true,
+        ),
+        (
+            "codex_cli_rs/0.170.0 (Mac OS 27.0.2; arm64) global-test",
+            false,
+        ),
+    ] {
         *policy.0.lock().unwrap() = gateway_core::account::OpaqueProviderData::new(
             json!({"mode":"custom","userAgent":ua})
                 .as_object()
@@ -63,6 +71,24 @@ async fn profile_subscription_and_avatar_follow_global_identity_changes() {
         assert_eq!(requests.len() - before, 3);
         for request in &requests[before..] {
             assert_eq!(request.headers["user-agent"], ua);
+            let webview = desktop && !request.url.path().contains("/estuary/");
+            assert_eq!(request.headers.contains_key("oai-did"), webview);
+            assert_eq!(
+                request.headers.contains_key("x-openai-web-frontend"),
+                webview
+            );
+            assert!(
+                !request
+                    .headers
+                    .contains_key("x-openai-codex-desktop-version")
+            );
+            assert!(
+                !request
+                    .headers
+                    .contains_key("x-openai-codex-desktop-build-flavor")
+            );
+            assert!(!request.headers.contains_key("origin"));
+            assert!(!request.headers.contains_key("referer"));
         }
     }
 }
@@ -262,7 +288,7 @@ async fn profile_avatar_reuses_cached_source_with_the_accounts_rotated_token() {
         .expect("profile statistics");
     store
         .repository()
-        .rotate_refreshed_oauth_secret(&account, secret("rotated-avatar-token"), None, None)
+        .rotate_refreshed_oauth_secret(&account, fedramp_secret("rotated-avatar-token"), None, None)
         .await
         .expect("rotate avatar account token");
     let avatar = service
@@ -288,7 +314,10 @@ async fn profile_avatar_reuses_cached_source_with_the_accounts_rotated_token() {
         avatar_request.headers["authorization"],
         "Bearer rotated-avatar-token"
     );
-    assert!(!avatar_request.headers.contains_key("cookie"));
+    assert_eq!(avatar_request.headers["x-openai-fedramp"], "true");
+    for name in ["cookie", "oai-did", "x-openai-web-frontend"] {
+        assert!(!avatar_request.headers.contains_key(name), "avatar: {name}");
+    }
     assert_eq!(
         avatar_request.headers["chatgpt-account-id"],
         "chatgpt-acct_profile_avatar"

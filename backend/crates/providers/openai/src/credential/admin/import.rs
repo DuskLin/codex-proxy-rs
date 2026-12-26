@@ -15,7 +15,7 @@ use super::{
 };
 use crate::credential::codec::OAuthRegistration;
 use crate::credential::recovery_log::CodexOAuthRecoveryOperation;
-use crate::credential::token_client::PersonalAccessTokenError;
+use crate::credential::token_client::{PersonalAccessTokenError, RefreshReason};
 use crate::credential::types::{
     CodexOAuthSecret, parse_access_token_expiration, parse_chatgpt_jwt_claims,
 };
@@ -83,17 +83,13 @@ impl CodexCredentialAdminService {
             .starts_with("at-")
         {
             let token = secret.access_token.expose_secret().trim();
-            let metadata = self
+            let (verified, metadata) = self
                 .personal_access_token_client
                 .as_ref()
                 .ok_or(PersonalAccessTokenError::Unavailable)?
-                .personal_access_token_metadata(token, proxy)
+                .verify_personal_access_token(token, proxy)
                 .await?;
-            secret = CodexOAuthSecret {
-                access_token: SecretString::from(token),
-                refresh_token: None,
-                id_token: None,
-            };
+            secret = verified;
             access_token_expires_at = None;
             metadata
         } else {
@@ -150,6 +146,7 @@ impl CodexCredentialAdminService {
                 return Err(CodexCredentialAdminError::InvalidCredential);
             }
             let secret = CodexOAuthSecret {
+                pat_fedramp: false,
                 access_token: SecretString::from(access_token),
                 refresh_token: refresh_token.map(SecretString::from),
                 id_token,
@@ -164,7 +161,7 @@ impl CodexCredentialAdminService {
         let refresh_token = refresh_token.ok_or(CodexCredentialAdminError::InvalidCredential)?;
         let tokens = self
             .refresher
-            .refresh_with_proxy(&refresh_token, proxy)
+            .refresh_with_proxy(&refresh_token, RefreshReason::Forced, proxy)
             .await
             .map_err(map_refresh_failure)?;
         let access_token = tokens
@@ -172,6 +169,7 @@ impl CodexCredentialAdminService {
             .ok_or(CodexCredentialAdminError::InvalidCredential)?;
         let access_token_expires_at = parse_access_token_expiration(&access_token);
         let secret = CodexOAuthSecret {
+            pat_fedramp: false,
             access_token: SecretString::from(access_token),
             // RT 未轮换时仍保留导入提供的 RT，保证本次补全不会丢失后续刷新能力
             refresh_token: tokens

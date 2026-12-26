@@ -877,6 +877,101 @@ async fn descendant_images_wait_for_the_owner_even_when_ordinary_queues_are_disa
 }
 
 #[tokio::test]
+async fn strict_child_waits_for_quota_recovery_or_parent_migration() {
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+    let store = Arc::new(MemoryAccountStore::default());
+    let primary = "acct_subagent_a";
+    let spare = "acct_subagent_b";
+    create_account(&store, primary).await;
+    store.set_quota_settings(
+        primary,
+        serde_json::from_value(json!({"codex:18000s": {"limitPercent": 95}})).unwrap(),
+    );
+    let server = MockServer::start().await;
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let (provider, quota) = provider_and_quota_with_affinity_and_base_url_and_leases(
+        &store,
+        Arc::new(MemorySessionAffinity::default()),
+        server.uri(),
+        leases.clone(),
+        0,
+    );
+    let observe_usage = async |used: u8| {
+        let headers = [
+            ("x-codex-primary-used-percent".to_owned(), used.to_string()),
+            (
+                "x-codex-primary-window-minutes".to_owned(),
+                "300".to_owned(),
+            ),
+        ];
+        quota
+            .synchronize_passive_rate_limits(
+                &store.account(primary).unwrap(),
+                &crate::support::quota_header_observations(&headers, SystemTime::now()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.account(primary).unwrap().quota_paused(), used >= 95);
+    };
+    let root = |id| {
+        provider.clone().execute(
+            planned_request("openai", turn_request("root", id)),
+            context(id, CancellationToken::new()),
+        )
+    };
+    let child = async |id: &str, timeout| {
+        provider
+            .clone()
+            .execute(
+                planned_request(
+                    "openai",
+                    Operation::Generate(generate_with_session_context("root", Some("child"), None)),
+                ),
+                context_with_affinity_policy(
+                    id,
+                    contract_account_scope(),
+                    account_policy().with_queue(ConcurrencyQueuePolicy {
+                        max_waiting: 1,
+                        timeout,
+                    }),
+                ),
+            )
+            .await
+            .map(|stream| stream.metadata().provider_account_id().clone())
+    };
+    drop(root("req_seed").await.unwrap());
+    create_account(&store, spare).await;
+    observe_usage(96).await;
+    let error = child("req_timeout", Duration::from_millis(120))
+        .await
+        .expect_err("the child cannot migrate to the idle account");
+    assert_eq!(error.kind(), ProviderErrorKind::ConcurrencyQueueTimeout);
+    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    assert!(error.retry_is_prohibited());
+    assert!(
+        gateway_core::error::GatewayError::from_provider(&error)
+            .client_message()
+            .contains("quota")
+    );
+    assert_eq!(leases.requests.lock().unwrap().len(), 1);
+
+    let mut waiting = std::pin::pin!(child("req_resume", Duration::from_secs(3)));
+    assert!(futures::FutureExt::now_or_never(waiting.as_mut()).is_none());
+    let full = child("req_full", Duration::from_secs(1)).await.unwrap_err();
+    assert_eq!(full.kind(), ProviderErrorKind::ConcurrencyQueueFull);
+    observe_usage(10).await;
+    assert_eq!(waiting.await.unwrap().as_str(), primary);
+
+    observe_usage(96).await;
+    let mut waiting = std::pin::pin!(child("req_follow", Duration::from_secs(3)));
+    assert!(futures::FutureExt::now_or_never(waiting.as_mut()).is_none());
+    let migrated = root("req_migrate").await.unwrap();
+    assert_eq!(migrated.metadata().provider_account_id().as_str(), spare);
+    assert_eq!(waiting.await.unwrap().as_str(), spare);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn child_queue_timeout_does_not_rebind_or_allow_provider_fallback() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
@@ -2060,6 +2155,77 @@ async fn disabled_account_blocks_only_bound_sessions_until_reenabled() {
         let recovered = select("original", "recovered", None).await.unwrap();
         assert_eq!(recovered.metadata().provider_account_id(), &primary);
     }
+}
+
+#[tokio::test]
+async fn preferred_session_migrates_when_the_primary_leaves_the_last_authorized_group() {
+    use gateway_core::account::AccountAffinity;
+    use gateway_core::routing::{AccountGroupId, RoutingGroupSnapshot};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let fallback = ProviderAccountId::new("acct_subagent_b").unwrap();
+    create_account(&store, primary.as_str()).await;
+    let provider = provider_with_affinity(&store, Arc::default());
+    let openai = ProviderKind::new("openai").unwrap();
+    let first = AccountGroupId::new("grp_11111111111111111111111111111111").unwrap();
+    let shared = AccountGroupId::new("grp_22222222222222222222222222222222").unwrap();
+    let other = AccountGroupId::new("grp_33333333333333333333333333333333").unwrap();
+    let key = ClientRoutingScope::restricted(
+        vec![
+            RoutingGroupSnapshot::new(first.clone(), "First".into()),
+            RoutingGroupSnapshot::new(shared.clone(), "Shared".into()),
+        ],
+        [first.clone(), shared.clone()].into(),
+        [openai.clone()].into(),
+    )
+    .unwrap();
+    let scope = |group: &AccountGroupId| {
+        FrozenAccountScope::new(
+            Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([
+                (
+                    primary.clone(),
+                    RuntimeAccount::new(openai.clone(), [group.clone()].into()),
+                ),
+                (
+                    fallback.clone(),
+                    RuntimeAccount::new(openai.clone(), [first.clone()].into()),
+                ),
+            ]))),
+            key.clone(),
+        )
+    };
+    let policy = account_policy().with_account_affinity(AccountAffinity::Preferred);
+    let select = async |scope, policy| {
+        provider
+            .clone()
+            .execute(
+                planned_request("openai", turn_request("root", "group-change")),
+                context_with_affinity_policy("req_group_change", Arc::new(scope), policy),
+            )
+            .await
+            .unwrap()
+            .metadata()
+            .provider_account_id()
+            .clone()
+    };
+    assert_eq!(select(scope(&first), policy).await, primary);
+    create_account(&store, fallback.as_str()).await;
+
+    // 另一个启用组仍授权主账号，本次请求排除它只应临时分流
+    assert_eq!(
+        select(scope(&shared).excluding_account(primary.clone()), policy).await,
+        fallback
+    );
+    assert_eq!(select(scope(&shared), policy).await, primary);
+
+    // 禁止迁移时仍按当前权限选号，保留原绑定
+    let protected = policy.with_migrate_session_on_account_loss(false);
+    assert_eq!(select(scope(&other), protected).await, fallback);
+    assert_eq!(select(scope(&first), policy).await, primary);
+
+    assert_eq!(select(scope(&other), policy).await, fallback);
+    assert_eq!(select(scope(&first), policy).await, fallback);
 }
 
 #[tokio::test]

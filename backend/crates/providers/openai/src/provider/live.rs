@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use gateway_core::account::GroupFeature;
 use gateway_core::engine::provider::{ProviderSelectionObservation, ProviderStream};
 use gateway_core::error::{ProviderError, ProviderErrorKind};
 use gateway_core::event::{
@@ -225,6 +226,8 @@ impl CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
+        let mut context = context;
+        context.require_group_feature(GroupFeature::Live)?;
         let upstream_model = upstream_model.cloned().ok_or_else(|| {
             provider_error(
                 ProviderErrorKind::InvalidRequest,
@@ -691,10 +694,11 @@ impl LiveGateway for CodexLiveGateway {
                 .resources
                 .live_call(request.call_id, request.client_api_key_id)
                 .await?;
-            if !request
+            let scope = request
                 .account_scope
-                .allows_model(&call.account, &call.record.data.model)
-            {
+                .for_feature(GroupFeature::Live)
+                .map_err(|_| denied())?;
+            if !scope.allows_model(&call.account, &call.record.data.model) {
                 return Err(denied());
             }
             let (account, authorization, installation_id) =

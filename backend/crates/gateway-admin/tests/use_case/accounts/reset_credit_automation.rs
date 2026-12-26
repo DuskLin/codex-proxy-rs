@@ -246,6 +246,14 @@ fn plan(expires_at: chrono::DateTime<Utc>) -> ResetCreditAutomation {
     }
 }
 
+// 按实际错峰算法反推到期时间，让用例以临期触发时刻为基准
+fn plan_due_at(due: chrono::DateTime<Utc>) -> ResetCreditAutomation {
+    let mut record = plan(due);
+    let credit = &mut record.state.credits[0];
+    credit.expires_at += due - credit.consume_at(&record.account_id, 10);
+    record
+}
+
 fn card(
     expires_at: chrono::DateTime<Utc>,
 ) -> gateway_admin::model::provider_credentials::ProviderResetCredit {
@@ -522,6 +530,22 @@ async fn automation_discards_externally_used_credit_and_stops_on_already_redeeme
             .reconcile_reset_credit_automation(account_id.clone())
             .await
             .unwrap();
+        if already_redeemed_after_query {
+            let stored = store
+                .reset_credit_automation("acct_test")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored.next_run_at,
+                stored.state.awaiting_weekly_recovery_since.unwrap() + TimeDelta::seconds(10)
+            );
+            advance_recovery(&store, 10);
+            provider.set_quota(ProviderQuota {
+                observed_at: Some(Utc::now()),
+                ..weekly_quota(99.0)
+            });
+        }
         services
             .accounts()
             .reconcile_reset_credit_automation(account_id)
@@ -538,6 +562,16 @@ async fn automation_discards_externally_used_credit_and_stops_on_already_redeeme
             .unwrap();
         assert!(stored.state.credits.is_empty());
         assert!(stored.state.pending.is_none());
+        assert!(stored.state.awaiting_weekly_recovery_since.is_none());
+        assert_eq!(stored.next_run_at, stored.state.next_discovery_at);
+        assert_eq!(
+            provider
+                .quota_requests()
+                .iter()
+                .filter(|q| q.refresh)
+                .count(),
+            if already_redeemed_after_query { 2 } else { 0 }
+        );
         if already_redeemed_after_query {
             assert_eq!(
                 stored.state.last_result.as_deref(),
@@ -806,12 +840,26 @@ async fn threshold_services(
     max_remaining: Option<u32>,
     early: bool,
 ) -> AdminServices {
-    super::super::AdminHarness::new()
-        .accounts(store)
-        .settings(Arc::new(StaticSettingsStore {
+    automation_services(
+        provider,
+        store,
+        StaticSettingsStore {
             reset_credit_on_low_weekly_quota: early,
             reset_credit_max_weekly_remaining_percent: max_remaining,
-        }))
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn automation_services(
+    provider: Arc<FakeProviderAdmin>,
+    store: Arc<FakeAccountStore>,
+    settings: StaticSettingsStore,
+) -> AdminServices {
+    super::super::AdminHarness::new()
+        .accounts(store)
+        .settings(Arc::new(settings))
         .provider(provider)
         .probe(Arc::new(SuccessfulAccountProbe))
         .build()
@@ -850,6 +898,18 @@ fn schedule_due_credit(provider: &FakeProviderAdmin, store: &FakeAccountStore) {
         .lock()
         .unwrap()
         .insert("acct_test".into(), plan(expiry));
+}
+
+// 将已确认用卡和下次检查一起前移，保留真实消费流程写入的其余状态
+fn advance_recovery(store: &FakeAccountStore, elapsed: i64) -> chrono::DateTime<Utc> {
+    let now = Utc::now();
+    let since = now - TimeDelta::seconds(elapsed);
+    let mut records = store.automations.lock().unwrap();
+    let record = records.get_mut("acct_test").unwrap();
+    record.state.awaiting_weekly_recovery_since = Some(since);
+    record.state.next_weekly_check_at = Some(now);
+    record.next_run_at = now;
+    since
 }
 
 fn advance_retry(store: &FakeAccountStore) {
@@ -1158,6 +1218,281 @@ async fn early_use_checks_only_known_cards_and_confirms_low_quota_before_spendin
 }
 
 #[tokio::test]
+async fn combined_use_checks_either_condition_once_and_rechecks_the_actual_card() {
+    for (threshold, used, planned_due, still_due, recovering, consume) in [
+        (None, 99.9, false, false, false, false),
+        (None, 100.0, false, false, false, true),
+        (Some(10), 90.0, false, false, false, true),
+        (Some(10), 90.0, false, false, true, false),
+        (Some(10), 20.0, true, true, true, true),
+        (Some(10), 95.0, true, true, false, true),
+        (Some(10), 20.0, true, false, false, false),
+    ] {
+        let provider = FakeProviderAdmin::new("openai", events());
+        let store = FakeAccountStore::new("openai", events());
+        enable_capability(&provider);
+        let now = Utc::now();
+        let due = now + TimeDelta::minutes(5);
+        let later = now + TimeDelta::days(2);
+        let mut record = plan(if planned_due { due } else { later });
+        record.state.awaiting_weekly_recovery_since = recovering.then_some(now);
+        store
+            .automations
+            .lock()
+            .unwrap()
+            .insert("acct_test".into(), record);
+        let mut replacement = card(later + TimeDelta::hours(1));
+        replacement.id = "card_2".into();
+        provider.reset_credits.lock().unwrap().push(replacement);
+        if still_due || !planned_due {
+            provider
+                .reset_credits
+                .lock()
+                .unwrap()
+                .push(card(if still_due { due } else { later }));
+        }
+        provider.set_quota(weekly_quota(used));
+        let services = automation_services(
+            provider.clone(),
+            store.clone(),
+            StaticSettingsStore {
+                reset_credit_on_low_weekly_quota: true,
+                reset_credit_also_on_expiry: true,
+                reset_credit_max_weekly_remaining_percent: threshold,
+            },
+        )
+        .await;
+        let id = ProviderAccountId::new("acct_test").unwrap();
+        let status = services
+            .accounts()
+            .reset_credit_automation_status(id.clone())
+            .await
+            .unwrap();
+        assert!(status.also_on_expiry);
+        assert_eq!(
+            status.weekly_trigger_remaining_percent,
+            Some(threshold.unwrap_or(0))
+        );
+        assert!(status.next_consume_at.is_some());
+        services
+            .accounts()
+            .reconcile_reset_credit_automation(id)
+            .await
+            .unwrap();
+        let commands = provider.reset_credit_commands();
+        assert_eq!(
+            commands.len(),
+            usize::from(consume),
+            "used={used}, planned_due={planned_due}, still_due={still_due}"
+        );
+        if consume {
+            assert_eq!(commands[0].credit_id.as_deref(), Some("card_1"));
+        }
+        // 周额度触发前复核一次，确认用卡后再回读一次
+        assert_eq!(
+            provider
+                .quota_requests()
+                .iter()
+                .filter(|request| request.refresh)
+                .count(),
+            usize::from(consume) + usize::from(consume && !still_due)
+        );
+        let saved = store
+            .reset_credit_automation("acct_test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(saved.next_run_at), saved.state.next_weekly_check_at);
+    }
+}
+
+#[tokio::test]
+async fn combined_use_wakes_at_expiry_before_weekly_poll_or_retry() {
+    let provider = FakeProviderAdmin::new("openai", events());
+    let store = FakeAccountStore::new("openai", events());
+    enable_capability(&provider);
+    let services = automation_services(
+        provider.clone(),
+        store.clone(),
+        StaticSettingsStore {
+            reset_credit_on_low_weekly_quota: true,
+            reset_credit_also_on_expiry: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = ProviderAccountId::new("acct_test").unwrap();
+    let due = Utc::now() + TimeDelta::seconds(15);
+    let record = plan_due_at(due);
+    provider
+        .reset_credits
+        .lock()
+        .unwrap()
+        .push(card(record.state.credits[0].expires_at));
+    for retry in [false, true] {
+        provider.set_quota(weekly_quota(if retry { 100.0 } else { 10.0 }));
+        if retry {
+            *provider.reset_credit_result.lock().unwrap() = "nothing_to_reset".into();
+        }
+        store
+            .automations
+            .lock()
+            .unwrap()
+            .insert("acct_test".into(), record.clone());
+        services
+            .accounts()
+            .reconcile_reset_credit_automation(id.clone())
+            .await
+            .unwrap();
+        let saved = store
+            .reset_credit_automation("acct_test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.next_run_at, due);
+        assert_eq!(saved.state.retry_at, retry.then_some(due));
+    }
+}
+
+#[tokio::test]
+async fn enabling_expiry_during_weekly_backoff_rechecks_the_credit_before_it_expires() {
+    let provider = FakeProviderAdmin::new("openai", events());
+    let store = FakeAccountStore::new("openai", events());
+    enable_capability(&provider);
+    let id = ProviderAccountId::new("acct_test").unwrap();
+    let expiry = Utc::now() + TimeDelta::seconds(25);
+    provider.reset_credits.lock().unwrap().push(card(expiry));
+    let weekly = threshold_services(provider.clone(), store.clone(), Some(10), true).await;
+    let combined = automation_services(
+        provider.clone(),
+        store.clone(),
+        StaticSettingsStore {
+            reset_credit_on_low_weekly_quota: true,
+            reset_credit_also_on_expiry: true,
+            reset_credit_max_weekly_remaining_percent: Some(10),
+        },
+    )
+    .await;
+
+    // 切换模式时 Store 会立即唤醒账号，但保留上一次检查的重试状态
+    for (reason, should_consume) in [
+        ("discovery_failed", false),
+        ("nothing_to_reset", false),
+        ("weekly_quota_above_threshold", true),
+        ("weekly_quota_unavailable", true),
+    ] {
+        let mut record = plan(expiry);
+        record.state.retry_at = Some(expiry);
+        record.state.last_result = Some(reason.into());
+        store
+            .automations
+            .lock()
+            .unwrap()
+            .insert("acct_test".into(), record);
+        let before = provider.reset_credit_commands().len();
+        weekly
+            .accounts()
+            .reconcile_reset_credit_automation(id.clone())
+            .await
+            .unwrap();
+        assert_eq!(provider.reset_credit_commands().len(), before);
+        let status = combined
+            .accounts()
+            .reset_credit_automation_status(id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            status.next_consume_at.unwrap() < expiry,
+            should_consume,
+            "{reason}"
+        );
+        combined
+            .accounts()
+            .reconcile_reset_credit_automation(id.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.reset_credit_commands().len(),
+            before + usize::from(should_consume),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn combined_use_rechecks_expiry_when_weekly_refresh_finishes() {
+    for refresh_fails in [false, true] {
+        let provider = FakeProviderAdmin::new("openai", events());
+        let store = FakeAccountStore::new("openai", events());
+        enable_capability(&provider);
+        let services = automation_services(
+            provider.clone(),
+            store.clone(),
+            StaticSettingsStore {
+                reset_credit_on_low_weekly_quota: true,
+                reset_credit_also_on_expiry: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let id = ProviderAccountId::new("acct_test").unwrap();
+        store
+            .automations
+            .lock()
+            .unwrap()
+            .insert("acct_test".into(), plan(Utc::now() + TimeDelta::days(1)));
+        provider.set_quota(weekly_quota(100.0));
+        let (release, gate) = tokio::sync::oneshot::channel();
+        *provider.reset_credit_query_gate.lock().unwrap() = Some(gate);
+        let (result, ()) = tokio::join!(
+            services
+                .accounts()
+                .reconcile_reset_credit_automation(id.clone()),
+            async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    provider.reset_credit_query_started.notified(),
+                )
+                .await
+                .unwrap();
+                let refresh = provider.pause_next_quota();
+                let due = Utc::now() + TimeDelta::milliseconds(500);
+                let record = plan_due_at(due);
+                provider
+                    .reset_credits
+                    .lock()
+                    .unwrap()
+                    .push(card(record.state.credits[0].expires_at));
+                release.send(()).unwrap();
+                provider.wait_for_quota_requests(2).await;
+                assert!(provider.quota_requests()[1].refresh);
+                if refresh_fails {
+                    provider.fail_next_quota(ProviderAdminErrorKind::Unavailable);
+                } else {
+                    provider.set_quota(weekly_quota(10.0));
+                }
+                // 让临期计划在上游复查仍未完成时到达
+                while let Ok(remaining) = (due - Utc::now()).to_std() {
+                    tokio::time::sleep(remaining).await;
+                }
+                refresh.send(()).unwrap();
+            }
+        );
+        result.unwrap();
+        let commands = provider.reset_credit_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].credit_id.as_deref(), Some("card_1"));
+        let saved = store
+            .reset_credit_automation("acct_test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.state.retry_at.is_none());
+        assert!(saved.state.pending.is_none());
+    }
+}
+
+#[tokio::test]
 async fn early_use_rechecks_live_quota_and_waits_for_a_new_recovery_after_restart() {
     let provider = FakeProviderAdmin::new("openai", events());
     let store = FakeAccountStore::new("openai", events());
@@ -1276,7 +1611,10 @@ async fn weekly_recovery_is_observed_without_cards_after_a_failed_quota_readback
         .unwrap();
     assert!(waiting.state.credits.is_empty());
     assert_eq!(waiting.state.last_result.as_deref(), Some("reset"));
-    assert!(waiting.next_run_at <= Utc::now() + TimeDelta::seconds(90));
+    assert_eq!(
+        waiting.next_run_at,
+        waiting.state.awaiting_weekly_recovery_since.unwrap() + TimeDelta::seconds(10)
+    );
 
     provider.set_quota(ProviderQuota {
         observed_at: Some(Utc::now()),
@@ -1317,4 +1655,177 @@ async fn weekly_recovery_is_observed_without_cards_after_a_failed_quota_readback
     let commands = provider.reset_credit_commands();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[1].credit_id.as_deref(), Some("next"));
+}
+
+#[tokio::test]
+async fn immediate_readback_and_cached_weekly_recovery_wait_for_provider_confirmation() {
+    let provider = FakeProviderAdmin::new("openai", events());
+    let store = FakeAccountStore::new("openai", events());
+    schedule_due_credit(&provider, &store);
+    let services = accounts_service(provider.clone(), store.clone()).await;
+    let accounts = services.accounts();
+    let id = ProviderAccountId::new("acct_test").unwrap();
+    let release = provider.pause_next_quota();
+    let (result, ()) = tokio::join!(
+        accounts.reconcile_reset_credit_automation(id.clone()),
+        async {
+            provider.wait_for_quota_requests(1).await;
+            provider.set_quota(ProviderQuota {
+                observed_at: Some(Utc::now()),
+                weekly_recovery_pending: true,
+                limit_reached: true,
+                ..weekly_quota(0.0)
+            });
+            release.send(()).unwrap();
+        }
+    );
+    result.unwrap();
+    accounts
+        .reconcile_reset_credit_automation(id.clone())
+        .await
+        .unwrap();
+    let waiting = store
+        .reset_credit_automation("acct_test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        waiting.next_run_at,
+        waiting.state.awaiting_weekly_recovery_since.unwrap() + TimeDelta::seconds(10)
+    );
+
+    // 周窗口已确认恢复，即使短窗口仍耗尽也应停止复查
+    advance_recovery(&store, 10);
+    provider.set_quota(ProviderQuota {
+        observed_at: Some(Utc::now()),
+        limit_reached: true,
+        ..weekly_quota(0.0)
+    });
+    accounts
+        .reconcile_reset_credit_automation(id)
+        .await
+        .unwrap();
+    let recovered = store
+        .reset_credit_automation("acct_test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recovered.state.awaiting_weekly_recovery_since.is_none());
+    assert_eq!(recovered.next_run_at, recovered.state.next_discovery_at);
+    assert_eq!(provider.reset_credit_commands().len(), 1);
+    assert_eq!(
+        provider
+            .quota_requests()
+            .iter()
+            .map(|r| r.refresh)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+}
+
+#[tokio::test]
+async fn confirmed_reset_rechecks_stale_weekly_quota_until_recovered_without_redeeming_again() {
+    let provider = FakeProviderAdmin::new("openai", events());
+    let store = FakeAccountStore::new("openai", events());
+    enable_capability(&provider);
+    let expiry = Utc::now() + TimeDelta::days(2);
+    provider.reset_credits.lock().unwrap().push(card(expiry));
+    store
+        .automations
+        .lock()
+        .unwrap()
+        .insert("acct_test".into(), plan(expiry));
+    let id = ProviderAccountId::new("acct_test").unwrap();
+    let settings = || StaticSettingsStore {
+        reset_credit_on_low_weekly_quota: true,
+        reset_credit_also_on_expiry: true,
+        reset_credit_max_weekly_remaining_percent: Some(0),
+    };
+    provider.set_quota(weekly_quota(100.0));
+    let services = automation_services(provider.clone(), store.clone(), settings()).await;
+    services
+        .accounts()
+        .reconcile_reset_credit_automation(id.clone())
+        .await
+        .unwrap();
+    let saved = || store.automations.lock().unwrap()["acct_test"].clone();
+    let waiting = saved();
+    assert!(waiting.state.credits.is_empty());
+    assert_eq!(
+        waiting.next_run_at,
+        waiting.state.awaiting_weekly_recovery_since.unwrap() + TimeDelta::seconds(10)
+    );
+
+    // 重启后提前唤醒只读缓存，不能推迟已落库的首次复查
+    let restarted = automation_services(provider.clone(), store.clone(), settings()).await;
+    let accounts = restarted.accounts();
+    let refreshes = || {
+        provider
+            .quota_requests()
+            .iter()
+            .filter(|r| r.refresh)
+            .count()
+    };
+    let initial = refreshes();
+    accounts
+        .reconcile_reset_credit_automation(id.clone())
+        .await
+        .unwrap();
+    assert_eq!(refreshes(), initial);
+    assert_eq!(saved().next_run_at, waiting.next_run_at);
+
+    // 查询失败、旧快照和仍需 Provider 确认的周额度回升都不能结束复查
+    for (elapsed, next) in [
+        (11, Some(30)),
+        (31, Some(60)),
+        (61, Some(120)),
+        (121, Some(421)),
+        (422, Some(722)),
+        (723, None),
+    ] {
+        let since = advance_recovery(&store, elapsed);
+        if elapsed == 31 {
+            *provider.quota_failure.lock().unwrap() = Some(ProviderAdminErrorKind::Unavailable);
+        }
+        let stale = elapsed == 61;
+        let confirming = elapsed == 422;
+        let used = if stale || confirming || next.is_none() {
+            18.0
+        } else {
+            100.0
+        };
+        provider.set_quota(ProviderQuota {
+            observed_at: Some(if stale { since } else { Utc::now() }),
+            weekly_recovery_pending: confirming,
+            limit_reached: confirming,
+            ..weekly_quota(used)
+        });
+        let before = refreshes();
+        accounts
+            .reconcile_reset_credit_automation(id.clone())
+            .await
+            .unwrap();
+        let record = saved();
+        assert_eq!(refreshes(), before + 1);
+        assert_eq!(provider.reset_credit_commands().len(), 1);
+        assert!(record.state.pending.is_none());
+        assert_eq!(record.state.last_result.as_deref(), Some("reset"));
+        if let Some(next) = next {
+            assert_eq!(record.state.awaiting_weekly_recovery_since, Some(since));
+            assert_eq!(
+                record.next_run_at,
+                record.state.next_weekly_check_at.unwrap()
+            );
+            let target = since + TimeDelta::seconds(next);
+            if elapsed < 120 {
+                assert_eq!(record.next_run_at, target);
+            } else {
+                assert!(record.next_run_at >= target);
+                assert!(record.next_run_at <= Utc::now() + TimeDelta::minutes(5));
+            }
+        } else {
+            assert!(record.state.awaiting_weekly_recovery_since.is_none());
+            assert_eq!(record.next_run_at, record.state.next_discovery_at);
+        }
+    }
 }

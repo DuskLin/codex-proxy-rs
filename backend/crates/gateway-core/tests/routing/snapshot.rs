@@ -3055,9 +3055,16 @@ fn fast_mode_ignores_unbound_groups_and_groups_that_deny_the_model() {
 }
 
 #[test]
-fn group_feature_permissions_merge_independently_with_deny_precedence() {
-    use gateway_core::account::ProviderAccountId;
+fn group_features_use_enabled_groups_and_require_a_common_grant() {
+    use gateway_core::account::{GroupFeature, GroupPermissions, ProviderAccountId};
     use gateway_core::routing::AccountGroupId;
+    let permissions = |allowed: bool| GroupPermissions {
+        image_generation: allowed,
+        subagents: !allowed,
+        sound: allowed,
+        video_understanding: !allowed,
+        live: allowed,
+    };
     for (allowed, other_allowed) in [(true, true), (true, false), (false, true), (false, false)] {
         for group_enabled in [false, true] {
             for bound in [false, true] {
@@ -3085,15 +3092,13 @@ fn group_feature_permissions_merge_independently_with_deny_precedence() {
                             "Restricted".to_owned(),
                             group_enabled,
                         )
-                        .with_image_generation(allowed)
-                        .with_subagents(!allowed),
+                        .with_permissions(permissions(allowed)),
                         SnapshotAccountGroupFacts::new(
                             open_group_id.clone(),
                             "Open".to_owned(),
                             true,
                         )
-                        .with_image_generation(other_allowed)
-                        .with_subagents(!other_allowed),
+                        .with_permissions(permissions(other_allowed)),
                     ],
                     vec![SnapshotProviderAccountFacts::new(
                         account_id.clone(),
@@ -3119,15 +3124,31 @@ fn group_feature_permissions_merge_independently_with_deny_precedence() {
                     .account_scope()
                     .clone();
                 assert!(scope.allows(&account_id));
+                let any_image = !bound || (group_enabled && allowed) || other_allowed;
+                let any_video = !bound || (group_enabled && !allowed) || !other_allowed;
                 assert_eq!(
-                    scope.allows_subagents(),
-                    !bound || (!allowed && !other_allowed)
-                );
-                assert_eq!(
-                    scope.allows_image_generation(),
-                    !bound || (allowed && other_allowed),
+                    scope.permissions(),
+                    GroupPermissions {
+                        image_generation: any_image,
+                        subagents: any_video,
+                        sound: any_image,
+                        video_understanding: any_video,
+                        live: any_image,
+                    },
                     "allowed={allowed}, other={other_allowed}, enabled={group_enabled}, bound={bound}"
                 );
+                let images = scope.for_feature(GroupFeature::ImageGeneration);
+                assert_eq!(images.is_ok(), any_image);
+                if let Ok(images) = images {
+                    assert!(images.allows(&account_id));
+                    // 即使账号同时在两个组，也不能拼接来自不同组的生图和子代理授权
+                    assert_eq!(
+                        images
+                            .for_feature(GroupFeature::CollaborativeSubagents)
+                            .is_ok(),
+                        !bound
+                    );
+                }
             }
         }
     }

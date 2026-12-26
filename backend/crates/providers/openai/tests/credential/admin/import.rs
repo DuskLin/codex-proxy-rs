@@ -22,7 +22,10 @@ use super::{SuccessfulImportRefresher, UnusedRefresher, test_jwt};
 use crate::support::{TestLeaseCoordinator, runtime_policy};
 
 #[tokio::test]
-async fn access_token_only_import_keeps_token_without_refresh() {
+async fn access_token_only_import_manages_devices_without_a_workspace_or_refresh() {
+    use gateway_admin::model::account_devices::DeviceSignOut;
+    use gateway_core::account::ProviderAccountStore as _;
+
     let access_token = test_jwt(serde_json::json!({
         "exp": (Utc::now() + chrono::Duration::days(1)).timestamp(),
         "https://api.openai.com/auth": {"chatgpt_user_id": "at-only-user"}
@@ -41,11 +44,82 @@ async fn access_token_only_import_keeps_token_without_refresh() {
         .await
         .expect("unexpired AT-only account must import without refresh");
 
-    let account = prepared.accounts().first().expect("one prepared account");
+    let account = prepared.into_accounts().remove(0);
     let runtime = CodexCredentialCodec::decode(&account.credential).expect("stored credential");
     let oauth = runtime.authentication.oauth().expect("OAuth credential");
     assert!(oauth.refresh_token.is_none());
     assert_eq!(account.account.upstream_user_id(), Some("at-only-user"));
+    assert!(account.account.upstream_account_id().is_none());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/accounts/sessions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "devices": [
+                {"session_id": "current", "is_current_device": true},
+                {"session_id": "other", "is_current_device": false}
+            ]
+        })))
+        .up_to_n_times(2)
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/backend-api/accounts/sessions/revoke"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"session_id":"other"}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/accounts/sessions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "devices": [{"session_id": "current", "is_current_device": true}]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/backend-api/accounts/logout_all"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let store = Arc::new(crate::support::MemoryAccountStore::default());
+    let id = account.account.id().clone();
+    store.create_account(account).await.unwrap();
+    let admin = crate::admin::initialized_test_bundle(store, server.uri())
+        .await
+        .admin;
+    let list = admin.devices(&id).await.unwrap();
+    assert_eq!(list.devices.len(), 2);
+    assert!(!list.devices[0].can_sign_out);
+    assert!(list.devices[1].can_sign_out);
+    let operation = DeviceSignOut::One(list.devices[1].id.clone());
+    let result = admin
+        .sign_out_devices(&id, &list.version, operation)
+        .await
+        .unwrap();
+    assert_eq!(result.completed, 1);
+    assert!(result.problem.is_none());
+    let all = admin
+        .sign_out_devices(&id, &list.version, DeviceSignOut::All)
+        .await
+        .unwrap();
+    assert!(all.all_requested);
+    assert!(all.problem.is_none());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[4].body.is_empty());
+    for request in requests {
+        assert_eq!(
+            request.headers["authorization"],
+            format!("Bearer {access_token}")
+        );
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+    }
 }
 
 #[tokio::test]
@@ -220,7 +294,7 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
     Mock::given(method("GET"))
         .and(path("/api/accounts/v1/user-auth-credential/whoami"))
         .and(header("authorization", "Bearer at-test-token"))
-        .and(header("accept", "application/json"))
+        .and(header("accept", "*/*"))
         .respond_with(ResponseTemplate::new(200).set_body_json(pat_identity()))
         .expect(1)
         .mount(&server)
@@ -237,6 +311,8 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
                         "https://api.openai.com/auth": {"chatgpt_user_id": "untrusted-jwt-user"}
                     })),
                     "account_id": "untrusted-document-account",
+                    "chatgpt_account_is_fedramp": true,
+                    "pat_fedramp": true,
                     "email": "untrusted-document@example.com",
                     "planType": "untrusted-plan", "expires_at": "2000-01-01T00:00:00Z"
                 }]
@@ -269,6 +345,7 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
         .oauth()
         .expect("shared Bearer transport");
     assert_eq!(secret.access_token.expose_secret(), "at-test-token");
+    assert!(!secret.pat_fedramp);
     assert!(secret.refresh_token.is_none());
     assert!(secret.id_token.is_none());
     let now = SystemTime::now();
@@ -282,7 +359,92 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
     assert!(!refresh_query.contains(account));
     let requests = server.received_requests().await.expect("requests");
     assert_eq!(requests[0].headers["originator"], "Codex Desktop");
-    assert!(!requests[0].headers.contains_key("chatgpt-account-id"));
+    for name in [
+        "chatgpt-account-id",
+        "version",
+        "x-openai-fedramp",
+        "cookie",
+    ] {
+        assert!(!requests[0].headers.contains_key(name), "whoami: {name}");
+    }
+}
+
+#[tokio::test]
+async fn pat_fedramp_routing_follows_verified_token_until_replaced() {
+    use gateway_core::account::ProviderAccountStore as _;
+
+    let server = MockServer::start().await;
+    let disguised = format!(
+        "at-{}",
+        test_jwt(serde_json::json!({
+            "https://api.openai.com/auth": {"chatgpt_account_is_fedramp": true}
+        }))
+    );
+    for (token, fedramp) in [("at-verified", true), (disguised.as_str(), false)] {
+        let mut identity = pat_identity();
+        identity["chatgpt_account_is_fedramp"] = serde_json::json!(fedramp);
+        Mock::given(path("/api/accounts/v1/user-auth-credential/whoami"))
+            .and(header("authorization", format!("Bearer {token}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(identity))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/api/codex/profiles/me"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"profile":{}, "stats":{}})),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let service = pat_service(&server);
+    let imported = service
+        .prepare_import_document_with_proxy(serde_json::json!({"accessToken": "at-verified"}), None)
+        .await
+        .unwrap()
+        .into_accounts()
+        .remove(0);
+    let account = imported.account.clone();
+    let store = Arc::new(crate::support::MemoryAccountStore::default());
+    store.create_account(imported).await.unwrap();
+    let admin = crate::admin::initialized_test_bundle(store.clone(), server.uri())
+        .await
+        .admin;
+    admin.profile_statistics(account.id()).await.unwrap();
+    store
+        .repository()
+        .rotate_refreshed_oauth_secret(
+            &account,
+            crate::support::secret("replacement-token"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    admin.profile_statistics(account.id()).await.unwrap();
+    let second = service
+        .prepare_import_document_with_proxy(serde_json::json!({"accessToken": disguised}), None)
+        .await
+        .unwrap()
+        .into_accounts()
+        .remove(0);
+    let second_id = second.account.id().clone();
+    store.create_account(second).await.unwrap();
+    admin.profile_statistics(&second_id).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let [whoami, original, replacement, second_whoami, regular] = requests.as_slice() else {
+        panic!("expected two verifications and three profile requests")
+    };
+    for request in [whoami, second_whoami, regular] {
+        assert!(!request.headers.contains_key("x-openai-fedramp"));
+    }
+    assert_eq!(original.headers["authorization"], "Bearer at-verified");
+    assert_eq!(original.headers["x-openai-fedramp"], "true");
+    assert_eq!(
+        replacement.headers["authorization"],
+        "Bearer replacement-token"
+    );
+    assert!(!replacement.headers.contains_key("x-openai-fedramp"));
 }
 
 #[tokio::test]
@@ -367,6 +529,7 @@ async fn pat_auth_json_import_and_cpr_round_trip_preserve_a_token_without_email(
     let server = MockServer::start().await;
     let mut identity = pat_identity();
     identity.as_object_mut().expect("object").remove("email");
+    identity["chatgpt_account_is_fedramp"] = serde_json::json!(true);
     Mock::given(method("GET"))
         .and(path("/api/accounts/v1/user-auth-credential/whoami"))
         .respond_with(ResponseTemplate::new(200).set_body_json(identity))
@@ -413,6 +576,9 @@ async fn pat_auth_json_import_and_cpr_round_trip_preserve_a_token_without_email(
         .expect("export PAT using the existing credential schema");
     let document = serde_json::to_value(exported).expect("export JSON");
     assert_eq!(document["accounts"][0]["label"], "");
+    let credentials = &document["accounts"][0]["credentials"];
+    assert!(credentials.get("patFedramp").is_none());
+    assert!(credentials.get("pat_fedramp").is_none());
     assert!(document["accounts"][0].get("createdAt").is_none());
     let imported = service
         .prepare_import_document_with_proxy(document, None)

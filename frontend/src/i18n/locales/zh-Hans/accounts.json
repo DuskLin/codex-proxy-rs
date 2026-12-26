@@ -408,7 +408,6 @@
       "outboundTunnel": "出站隧道",
       "boundAccounts": "已绑 {count} 个账号",
       "testExit": "测试出口",
-      "selectToTest": "选择出口后可测试连接",
       "disabledUsesDefault": "代理已禁用，将测试部署默认出口",
       "connected": "出口连通 · {latencyMs} ms",
       "testIncomplete": "未取得测试结果，请重新测试"
@@ -696,6 +695,7 @@
       "automaticallyUseResetCard": "自动使用重置卡",
       "automaticUsageRules": "自动使用规则",
       "setTiming": "设置用卡时机",
+      "combinedTiming": "剩余周额度 ≤ {percent}%\n或到期前 {leadMinutes} 分钟",
       "weeklyThreshold": "剩余周额度 ≤ {percent}%",
       "minutesInAdvance": "提前 {leadMinutes} 分钟",
       "nextUse": "临期用卡时间 {nextConsumeAtDisplay}",
@@ -747,6 +747,11 @@
       "attentionHelp": "该账号当前状态需要关注",
       "retestHelp": "重新测试连接以获取最新状态",
       "rateLimitedHelp": "上游暂时限制了请求频率，系统正在冷却该账号",
+      "groupQuotaLimited": "模型额度受限",
+      "groupLimitScope": "上游额度不足，以下模型组暂停调度，其他组仍可用",
+      "allGroupsExhausted": "当前所有模型组的额度均已耗尽",
+      "limitedGroups": "受限模型组 · 预计恢复",
+      "groupLimitRecovery": "可刷新额度，或在「更多操作」中测试受限模型",
       "limitedModels": "受限模型 · 预计恢复",
       "modelLimitScope": "仅下列模型受限，其他模型仍可调度",
       "modelCooldownRemaining": "剩余 {seconds} 秒",
@@ -770,7 +775,6 @@
       "platformType": "平台",
       "proxy": "代理",
       "accountGrouping": "分组",
-      "usageSort": "按保留期内的累计 Token 排序",
       "lastUsed": "最后使用",
       "tokenExpires": "令牌过期",
       "quotaExhausted": "配额耗尽",
@@ -827,6 +831,27 @@
       "morePlans": "查看其余 {count} 种套餐",
       "nodeQuota": "节点额度",
       "quota": "上游额度"
+    },
+    "devices": {
+      "title": "登录设备",
+      "description": "受信任设备可接收登录批准请求等安全通知",
+      "loading": "正在查询登录设备",
+      "queryFailed": "查询失败",
+      "empty": "暂无设备",
+      "unknown": "未知设备",
+      "current": "当前设备",
+      "credentialSession": "CPR 会话",
+      "trusted": "受信任",
+      "signedIn": "登录于 {time}",
+      "checked": "查询于 {time}",
+      "signOut": "登出",
+      "signOutAll": "登出全部设备",
+      "currentProtected": "不可单独登出",
+      "confirmAll": "当前设备和其他设备都需重新登录",
+      "allRequested": "已提交全部设备登出请求，最多需要 30 分钟生效",
+      "completed": "已确认登出 {count} 台设备",
+      "requestUnconfirmed": "{message}\n无法确认登出结果，请刷新列表核对后再操作",
+      "confirmAllTitle": "登出全部设备？"
     }
   }
 }

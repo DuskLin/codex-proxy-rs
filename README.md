@@ -25,7 +25,7 @@ A self-hosted AI gateway for Codex CLI, Claude Code, Grok Build, and Antigravity
 - **[账号接入](docs/api.md#账号能力导入与-oauth)**　集中管理 OpenAI（Codex）、xAI（Grok）、Google Antigravity 和 Command Code 订阅账号。通过 [API Key](docs/api.md#api-key-账号) 接入时，可用协议取决于所选平台
 - **[模型接口](docs/api.md#3-模型数据面与模型目录)**　OpenAI Responses、Anthropic Messages 和 Google GenAI（Gemini）请求发往使用相同协议的上游。也可通过 OpenAI API 的 [Chat Completions](docs/api.md#chat-completions-请求) 接口访问这三类上游，网关会转换请求和响应
 - **[多账号调度](docs/api.md#智能调度)**　根据负载、剩余额度和健康状态选择可用账号，也可轮询分配请求
-- **[访问控制](docs/api.md#限额与调度)**　通过[账号分组](docs/api.md#6-账号分组)限定可用模型，为每个 Client Key 设置并发上限、每分钟请求数和消费限额
+- **[访问控制](docs/api.md#限额与调度)**　通过[账号分组](docs/api.md#6-账号分组)限定可用模型和功能，为每个 Client Key 设置并发上限、每分钟请求数和消费限额
 - **[用量查询](docs/api.md#key-用量与客户端配置)**　使用 Client Key 登录，查看该密钥的用量趋势、剩余额度和请求记录
 
 ## 快速预览
@@ -65,6 +65,15 @@ curl -fsSL https://raw.githubusercontent.com/zyycn/codex-proxy-rs/main/deploy/in
   <tr>
     <td width="24%" align="center"><a href="https://api.muteki.site/register?aff=CPR"><img src="docs/sponsors/marucode.jpg" alt="MaruCode" width="100%"></a></td>
     <td><a href="https://api.muteki.site/register?aff=CPRS">MaruCode</a> ——偶尔做做慈善的小破站 API，站内 🍟每周星期四 会做 限时倍率活动 ，目前已运营半年有余，大群3K人，主打稳定、欢迎高校、企业等合作，感谢🙇，自营号池，不搞充值营销套路，主要提供 Codex（GPT 6.3 Astra）、Claude (Claude Opus 5.5)、GPT Image 2.6 等主流模型，支持 <strong>WebSocket 协议</strong>，明码标价倍率(Codex 0.045x, CC 0.25x)，实时汇率，支持检测模型指纹！</td>
+  </tr>
+  <tr>
+    <td width="24%" align="center"><a href="https://www.ipwo.net/?ref=GitHubcodexproxyrs"><img src="docs/sponsors/ipwo.jpg" alt="IPWO" width="100%"></a></td>
+    <td>
+      <a href="https://www.ipwo.net/?ref=GitHubcodexproxyrs">IPWO</a>住宅代理支持 HTTP(S)、SOCKS5、国家及城市定位和灵活会话配置。<br>
+      拥有覆盖 195+ 国家和地区住宅代理资源。<br>
+      提供动态住宅代理与静态住宅代理与不限量代理，适用于 API 访问、网络测试及合规数据采集，动态代理<strong>2GB无门槛免费测试</strong>，静态代理低至<strong>9.9元/月/条</strong>。<br>
+      优惠码：<code>0205</code>
+    </td>
   </tr>
 </table>
 

@@ -439,6 +439,23 @@ V2 远程压缩通过 Responses 接口发送 `compaction_trigger`，网关和上
 Codex OAuth 账号的上游传输方式默认 WS；固定为 SSE 的账号不承接必须依赖 WS 的预热及连接内续接。
 仅使用这类账号时，客户端保持 `supports_websockets = false`，避免先尝试 WS 再回退
 
+### Sound 和视频工具
+
+只配置自定义模型 Provider 时，Codex CLI 不会自动连接网关的 MCP 入口。要使用 Sound 或视频工具，
+在启动 Codex 的环境中将 `CPR_KEY` 设为客户端密钥，在 `config.toml` 增加一个独立的服务表并重启客户端
+
+```toml
+[mcp_servers.cpr]
+url = "http://127.0.0.1:8080/v1/openai/backend-api/ps/mcp"
+bearer_token_env_var = "CPR_KEY"
+```
+
+把地址换成实际网关地址，远程连接使用 HTTPS。在 `/mcp` 中查看 `cpr` 返回的工具。
+在分组管理的 OpenAI 设置中分别控制 Sound 和视频理解。无模型的 MCP 工具按[分组权限](../docs/api.md#分组功能权限)选号。
+例如，让同一把 Key 的生图只走 A、Sound 只走 B，可建两个分组并同时绑定这把 Key。在图像组加入 A 并关闭声音生成，在声音组加入 B 并关闭图像生成。
+Sound 需要有权限的付费 OAuth 账号，生成内容可能保存在上游账号中。工具范围和文件上传方式见
+[Sound 声音生成](../docs/api.md#sound-声音生成)和[视频直传与读取](../docs/api.md#视频直传与读取)
+
 ### 语音通话
 
 使用 `/voice` 时，将 Provider 的 `base_url`（创建通话）和顶层 `experimental_realtime_ws_base_url`（控制连接）
@@ -448,7 +465,9 @@ Codex OAuth 账号的上游传输方式默认 WS；固定为 SSE 的账号不承
 反向代理须允许 WebSocket Upgrade，Responses 的 `supports_websockets` 开关不影响语音。
 若通话已创建但报 `realtime websocket handshake failed`，检查客户端日志中 `connecting realtime websocket` 的目标是否为网关
 
-语音使用具备上游权限的 OAuth 账号，音频流由客户端与上游直接传输，路由与限制见
+语音需要具备上游权限的 OAuth 账号。绑定分组后，请在提供语音账号的启用分组中勾选「语音通话」。
+如果账号或分组使用模型白名单，还需放行实际语音模型。例如，`gpt-realtime` 按 `gpt-live-1-codex` 检查，
+`gpt-live-1.1-codex` 按原名检查。音频流由客户端与上游直接传输，路由与限制见
 [Codex Live 语音通话](../docs/api.md#codex-live-语音通话)
 
 ### 时区与客户端环境信息
@@ -884,6 +903,9 @@ git push origin "refs/tags/$tag"
 重建后旧容器里的在线回滚备份会消失。需要回退时，先核对数据库迁移兼容性，再恢复上一次的覆盖文件或原部署镜像，按相同参数只重建网关。不要删除数据目录或执行 `docker compose down -v`。数据库恢复另见[备份与恢复](#备份与恢复)。
 
 ### 升级前检查
+
+**升级前请检查绑定多个分组的 Key。** 以前，任一绑定分组关闭生图或协作子代理，整把 Key 都会禁用该功能。
+现在只要有一个启用分组允许该功能，就能使用该组的合格账号。停用分组不再限制其他分组。若要继续对整把 Key 禁用某项功能，请在所有绑定分组中关闭它。
 
 1. 阅读目标发行版的发布说明，核对[支持的升级通道](#版本命名与升级规则)。保存当前发行文件、部署配置及[数据库备份](#备份与恢复)。程序回滚只恢复二进制、Web 资源和官方插件目录，降级前须确认目标程序能读取数据库的[迁移记录](../backend/migrations/README.md#排查迁移冲突)
 2. 从目标 Release 下载部署附件并校验摘要。对照同版 `config.example.yaml` 将所需配置合入现有 `config.yaml`，保留凭据和 Compose 自定义项

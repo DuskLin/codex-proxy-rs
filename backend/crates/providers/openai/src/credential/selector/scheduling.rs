@@ -25,7 +25,7 @@ use gateway_core::provider_ports::{
     ProviderSchedulingLeaseRequest, ProviderSessionAffinityKey, ProviderSessionBinding,
     ProviderSessionClaim, ProviderSessionExclusions, ProviderStoreError, session_migration_blocked,
 };
-use gateway_core::routing::{ProviderKind, UpstreamModelId};
+use gateway_core::routing::{FrozenAccountScope, ProviderKind, UpstreamModelId};
 use gateway_protocol::request::Daybreak;
 use url::Url;
 
@@ -277,7 +277,7 @@ struct AffinityTelemetry {
 struct AccountConstraints<'a> {
     attempt: &'a AttemptContext,
     continuation_account: Option<&'a ProviderAccountId>,
-    file_account: Option<&'a ProviderAccountId>,
+    resource_account: Option<&'a ProviderAccountId>,
 }
 
 impl<'a> AccountConstraints<'a> {
@@ -299,14 +299,14 @@ impl<'a> AccountConstraints<'a> {
             | ContinuationAttempt::ReplayAny
             | ContinuationAttempt::RotateForClientReplay(_) => None,
         };
-        // 已直传的文件只能由创建账号访问，账号满载和重试均沿用固定归属
-        let file_account = match model {
-            CodexSelectionModel::Video(_, owner) => owner,
+        // 已直传的文件和声音任务只能由创建账号访问，账号满载和重试均沿用固定归属
+        let resource_account = match model {
+            CodexSelectionModel::Media(_, owner, _) => owner,
             _ => None,
         };
         if attempt
             .required_account()
-            .zip(continuation_account.or(file_account))
+            .zip(continuation_account.or(resource_account))
             .is_some_and(|(required, owner)| required != owner)
         {
             return Err(CredentialSelectionError::NoEligibleCredential);
@@ -314,7 +314,7 @@ impl<'a> AccountConstraints<'a> {
         Ok(Self {
             attempt,
             continuation_account,
-            file_account,
+            resource_account,
         })
     }
 
@@ -322,7 +322,7 @@ impl<'a> AccountConstraints<'a> {
         self.attempt
             .required_account()
             .or(self.continuation_account)
-            .or(self.file_account)
+            .or(self.resource_account)
     }
 
     fn validate_binding(
@@ -343,9 +343,8 @@ impl<'a> AccountConstraints<'a> {
     fn excluded_accounts(
         &self,
         candidates: &[AccountCandidate],
-        follow_account: Option<&ProviderAccountId>,
         session_exclusions: Option<&ProviderSessionExclusions>,
-    ) -> Result<BTreeSet<ProviderAccountId>, CredentialSelectionError> {
+    ) -> BTreeSet<ProviderAccountId> {
         let mut excluded = self.attempt.excluded_accounts().clone();
         if !self
             .attempt
@@ -353,16 +352,12 @@ impl<'a> AccountConstraints<'a> {
             .bypasses_local_eligibility()
         {
             for candidate in candidates {
-                if self
-                    .attempt
-                    .excludes_proxy(candidate.account.outbound_proxy())
+                // 额度暂停只排除本轮候选，严格跟随的子线程仍可等待额度恢复或根线程迁移
+                if candidate.account.quota_paused()
+                    || self
+                        .attempt
+                        .excludes_proxy(candidate.account.outbound_proxy())
                 {
-                    excluded.insert(candidate.account.id().clone());
-                }
-                if candidate.account.quota_paused() {
-                    if follow_account == Some(candidate.account.id()) {
-                        return Err(CredentialSelectionError::PolicyFiltered);
-                    }
                     excluded.insert(candidate.account.id().clone());
                 }
             }
@@ -379,7 +374,7 @@ impl<'a> AccountConstraints<'a> {
                     .map(|candidate| candidate.account.id().clone()),
             );
         }
-        Ok(excluded)
+        excluded
     }
 }
 
@@ -603,7 +598,7 @@ impl CodexCredentialSelector {
                             CredentialSelectionError::CapacityUnavailable { .. }
                                 | CredentialSelectionError::NoEligibleCredential
                                 | CredentialSelectionError::WebSocketUnavailable { .. }
-                                | CredentialSelectionError::QuotaExhausted
+                                | CredentialSelectionError::QuotaExhausted { .. }
                         )
                     },
                 )
@@ -1305,19 +1300,24 @@ impl CodexCredentialSelector {
             let session_exclusions = cyber_policy_scope
                 .as_ref()
                 .and_then(|scope| scope.state.as_ref());
-            let excluded =
-                constraints.excluded_accounts(&candidates, follow_account, session_exclusions)?;
+            let excluded = constraints.excluded_accounts(&candidates, session_exclusions);
             let mut shortest_retry = None;
             let mut busy_accounts = BTreeSet::new();
             let binding_wait_error = |rejection| {
                 if rejection == QueueRejection::Timeout
                     && pinned_account.is_none()
                     && let Some(account) = follow_account
-                    && !account_ids.contains(account)
                 {
-                    // 仅在本次授权范围内区分明确的模型限制，其余资格缺失不推测原因
-                    let reason = match (model.model(), request.attempt.account_scope()) {
-                        (Some(model), Some(scope))
+                    // 只报告本轮授权范围内已确认的限制，普通并发等待沿用队列错误
+                    let parent = candidates.iter().find(|c| c.account.id() == account);
+                    let reason = match (parent, model.model(), request.attempt.account_scope()) {
+                        (Some(parent), _, _) if parent.account.quota_paused() => {
+                            "The parent session's account is paused by its quota limit."
+                        }
+                        (Some(_), _, _) => {
+                            return CredentialSelectionError::QueueRejected(rejection);
+                        }
+                        (None, Some(model), Some(scope))
                             if scope.allows(account) && !scope.allows_model(account, model) =>
                         {
                             "The parent session's account does not allow the requested model."
@@ -1363,6 +1363,23 @@ impl CodexCredentialSelector {
                     if !waiting.can_try(candidate.account.id()) {
                         context.busy_accounts.insert(candidate.account.id().clone());
                     }
+                }
+                // 混合池优先用可用的付费账号发现完整目录，其余账号仍可发现视频工具
+                if matches!(model, CodexSelectionModel::McpDiscovery)
+                    && context.preferred_account.is_none()
+                {
+                    let mut paid = context.clone();
+                    paid.excluded_accounts.extend(
+                        candidates
+                            .iter()
+                            .filter(|c| {
+                                !crate::credential::MediaAccess::PaidOAuth.allows(&c.account)
+                            })
+                            .map(|c| c.account.id().clone()),
+                    );
+                    context.preferred_account = AccountSelector
+                        .select(&candidates, &paid)
+                        .map(|choice| choice.candidate().account.id().clone());
                 }
                 let selection = match request
                     .attempt
@@ -1504,10 +1521,7 @@ impl CodexCredentialSelector {
                         &context,
                         &model_rate_limited_accounts,
                         shortest_retry,
-                        !queue_enabled
-                            && candidates
-                                .iter()
-                                .any(|candidate| AccountSelector.can_wait_for(candidate, &context)),
+                        &self.quota,
                         websocket_rejected,
                         session_exclusions,
                     ));
@@ -1576,6 +1590,7 @@ impl CodexCredentialSelector {
                         || !self
                             .preferred_primary_needs_migration(
                                 primary,
+                                requirements.scope,
                                 queue_policy.timeout,
                                 binding_policy,
                             )
@@ -1826,13 +1841,19 @@ impl CodexCredentialSelector {
         }
     }
 
-    /// 只按账号整体的当前事实迁移主绑定，临时容量和单模型限制仍允许恢复热缓存
+    /// 只按 Key 分组授权和账号整体状态迁移，临时分流仍允许恢复热缓存
     async fn preferred_primary_needs_migration(
         &self,
         binding: &ProviderSessionBinding,
+        scope: Option<&FrozenAccountScope>,
         recovery_window: Duration,
         policy: AccountSelectionPolicy,
     ) -> Result<bool, CredentialSelectionError> {
+        if policy.migrate_session_on_account_loss()
+            && scope.is_some_and(|scope| scope.excluded_by_client_groups(binding.account_id()))
+        {
+            return Ok(true);
+        }
         let Some(account) = self
             .repository
             .store()
@@ -2039,7 +2060,7 @@ fn no_candidate_error(
     context: &AccountSelectionContext,
     model_rate_limited_accounts: &BTreeSet<ProviderAccountId>,
     shortest_retry: Option<Duration>,
-    has_wait_candidates: bool,
+    quota: &super::CodexCredentialQuotaService,
     websocket_rejected: bool,
     session_exclusions: Option<&ProviderSessionExclusions>,
 ) -> CredentialSelectionError {
@@ -2068,13 +2089,17 @@ fn no_candidate_error(
         .filter_map(|cooldown| cooldown.until.duration_since(context.now).ok())
         .min();
     let shortest_retry = minimum_duration(shortest_retry, cooldown_retry);
-    if has_wait_candidates || shortest_retry.is_some() {
+    if shortest_retry.is_some()
+        || candidates
+            .iter()
+            .any(|candidate| AccountSelector.can_wait_for(candidate, context))
+    {
         return CredentialSelectionError::CapacityUnavailable {
             retry_after: shortest_retry,
         };
     }
     // 空池和策略排除不能判成额度耗尽
-    let mut statuses = remaining.map(|candidate| {
+    let mut statuses = remaining.clone().map(|candidate| {
         candidate
             .account
             .status_projection(context.now, candidate.signals.cooldown)
@@ -2084,7 +2109,18 @@ fn no_candidate_error(
         && statuses.next() == Some(AccountStatus::QuotaExhausted)
         && statuses.all(|status| status == AccountStatus::QuotaExhausted);
     if quota_exhausted && !websocket_rejected {
-        CredentialSelectionError::QuotaExhausted
+        let reset_at = remaining
+            .filter(|candidate| context.allows_shift(candidate))
+            .filter(|candidate| {
+                context
+                    .account_scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.allows(candidate.account.id()))
+            })
+            .filter_map(|candidate| quota.exhausted_reset_at(&candidate.account))
+            .filter(|at| *at > context.now)
+            .min();
+        CredentialSelectionError::QuotaExhausted { reset_at }
     } else if session_exclusions.is_some_and(|state| {
         !candidates.is_empty()
             && candidates

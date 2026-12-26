@@ -31,6 +31,8 @@ export interface AccountQuotaWindow {
   usedPercentDisplay: string
   limitReached: boolean
   localUsage?: unknown
+  groupDeniedUntil?: string
+  groupDeniedUntilDisplay?: string
   resetAt: string | null
   resetAtDisplay: string
 }
@@ -237,6 +239,7 @@ export interface AccountCapabilities {
   quota: boolean
   quotaRefresh: boolean
   quotaForecast: boolean
+  devices: boolean
   profile: boolean
   subscription: boolean
   avatar: boolean

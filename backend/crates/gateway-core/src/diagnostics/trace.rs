@@ -20,6 +20,7 @@ use super::{body_fingerprint, diagnostic_headers};
 pub const MAX_TRACE_SNAPSHOT_BYTES: usize = 128 * 1024;
 
 const MAX_EVENTS: usize = 128;
+const MAX_JSON_INSPECTION_BYTES: usize = 128 * 1024;
 const HEAD_EVENTS: usize = 8;
 const MAX_DATA_BYTES: usize = 4096;
 const MAX_BUFFER_BYTES: usize = MAX_TRACE_SNAPSHOT_BYTES / 2;
@@ -215,11 +216,19 @@ impl TraceContext {
         }
     }
 
-    /// 入站 JSON 先记录再解析业务语义，包括未知事件和 metadata
+    /// 记录响应正文和传输事件，包括未知事件和 metadata
     /// 原文仅在现有 request_dump 开关打开时写入其独立文件
     pub fn capture(&self, stage: &'static str, bytes: &[u8]) {
         self.dump(stage, bytes);
         self.capture_named_event(stage, bytes, None);
+    }
+
+    /// 请求只记录当前传输阶段的字节数，显式开启原文转储时沿用独立出口
+    pub fn capture_request(&self, stage: &'static str, bytes: &[u8]) {
+        if self.is_enabled() {
+            self.dump(stage, bytes);
+            self.record(stage, json!({"body": {"bytes": bytes.len()}}));
+        }
     }
 
     /// 已转储原始数据时，只提取完整事件的安全摘要
@@ -271,8 +280,10 @@ impl TraceContext {
         if !self.is_enabled() {
             return false;
         }
-        if bytes.len() > 128 * 1024 {
-            self.record("capture.gap", json!({"reason": "json_inspection_size_limit", "stage": stage, "body": body_fingerprint(bytes)}));
+        if bytes.len() > MAX_JSON_INSPECTION_BYTES {
+            self.record("capture.gap", json!({
+                "reason": "json_inspection_size_limit", "stage": stage, "body": body_fingerprint(bytes)
+            }));
             return false;
         }
         true

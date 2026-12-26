@@ -14,6 +14,7 @@ use super::{
 };
 use crate::credential::codec::CodexCredentialCodec;
 use crate::credential::recovery_log::CodexOAuthRecoveryOperation;
+use crate::credential::token_client::RefreshReason;
 use crate::credential::types::{CodexOAuthSecret, parse_access_token_expiration};
 
 impl CodexCredentialAdminService {
@@ -85,6 +86,7 @@ impl CodexCredentialAdminService {
             .refresher
             .refresh_with_proxy(
                 refresh_token.expose_secret(),
+                RefreshReason::Forced,
                 current.account.outbound_proxy(),
             )
             .await;
@@ -109,6 +111,7 @@ impl CodexCredentialAdminService {
                 .map(DateTime::<Utc>::from),
         };
         let secret = CodexOAuthSecret {
+            pat_fedramp: false,
             access_token: tokens
                 .access_token
                 .map(SecretString::from)

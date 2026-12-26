@@ -97,7 +97,7 @@ impl PreparedWebSocket {
     pub(crate) fn prepare_continuation(
         &mut self,
         request: Option<&mut CodexResponsesRequest>,
-        prefix: &mut Vec<serde_json::Value>,
+        prefix: &mut Option<Vec<serde_json::Value>>,
         preserve_response_id: bool,
     ) {
         if preserve_response_id {
@@ -667,7 +667,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         "upstreamRequestId": metadata.diagnostics.request_id,
         "headers": gateway_core::diagnostics::diagnostic_headers(metadata.diagnostics.trace_headers.iter().map(|(name, value)| (name.as_str(), value.as_str()))),
     }));
-    trace.capture("upstream.request.body", request.payload_text().as_bytes());
+    trace.capture_request("upstream.request.body", request.payload_text().as_bytes());
     let permits_fresh_connection = request.continuation().permits_fresh_connection();
     match websocket.upload(request.payload_text).await {
         Ok(super::control::UploadOutcome::Flushed) => {

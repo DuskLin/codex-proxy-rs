@@ -34,6 +34,7 @@ pub struct ProviderAccountCapabilities {
     pub quota: bool,
     pub quota_refresh: bool,
     pub quota_forecast: bool,
+    pub devices: bool,
     pub profile: bool,
     pub subscription: bool,
     pub avatar: bool,
@@ -97,7 +98,8 @@ pub struct AccountListQuery {
     pub group_filter: Option<AccountGroupFilter>,
     pub search: Option<String>,
     pub status: Option<AccountStatus>,
-    pub sort: Option<AccountSort>,
+    /// 按优先级排列，空列表使用默认顺序
+    pub sort: Vec<AccountSort>,
 }
 
 /// Admin query service 从运行态存储取得的当前账号冷却快照
@@ -111,7 +113,7 @@ pub struct AccountRuntimeSnapshot {
     pub in_flight: Option<BTreeMap<String, u64>>,
 }
 
-/// 展示状态会计入模型限流，整号可用性独立用于统计容量
+/// 展示状态计入模型和模型组限流，整号可用性独立用于统计容量
 pub struct AccountDisplayStatus {
     pub projection: AccountStatusProjection,
     pub model_cooldowns: Vec<ProviderScopedCooldown>,
@@ -147,7 +149,11 @@ impl AccountRuntimeSnapshot {
             .filter(|model| model.credential_revision().get() == revision.get())
             .cloned()
             .collect::<Vec<_>>();
-        if !model_cooldowns.is_empty()
+        let group_limited = facts
+            .quota
+            .group_limited_until()
+            .is_some_and(|until| until > now);
+        if (group_limited || !model_cooldowns.is_empty())
             && matches!(
                 projection.status,
                 AccountStatus::Normal | AccountStatus::QuotaPaused

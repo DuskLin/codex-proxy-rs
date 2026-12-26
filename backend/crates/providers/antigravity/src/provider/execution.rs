@@ -12,6 +12,7 @@ use gateway_core::{
         },
     },
     error::{ProviderError, ProviderErrorKind as Kind},
+    event::{FinishReason, GatewayEvent},
     operation::Operation,
     upstream::{UpstreamSendState, UpstreamTransport},
 };
@@ -166,13 +167,19 @@ impl AntigravityProvider {
                     }
                     let error_token = selected.material.token().to_owned();
                     let quota_started_at = std::time::SystemTime::now();
-                    let record_failure = async |error| {
+                    let record_failure = async |error, before_output: bool| {
                         let error = match terminal_context.account_eligibility() {
                             AccountEligibilityPolicy::BypassForDiagnostic => crate::transport::connection_test_error(error, &error_token),
                             AccountEligibilityPolicy::Enforce => crate::transport::client_error(error, &error_token, native_error),
                             _ => error,
                         };
-                        feedback.record_failure(&selected.account, &model, records_account_feedback, error).await
+                        let recover = before_output && !native_api
+                            && terminal_context.account_eligibility() == AccountEligibilityPolicy::Enforce
+                            && !terminal_context.credential_recovery_attempted()
+                            && !terminal_context.cancellation().is_cancelled()
+                            && !deadline.is_elapsed();
+                        feedback.record_failure(&selected.account, &model, records_account_feedback,
+                            recover.then_some(error_token.as_str()), error).await
                     };
                     let response = tokio::select! {
                         biased;
@@ -213,7 +220,7 @@ impl AntigravityProvider {
                     };
                     let response = match response {
                         Ok(response) => response,
-                        Err(error) => Err(record_failure(error).await)?,
+                        Err(error) => Err(record_failure(error, true).await)?,
                     };
                     let context = crate::transport::ResponseContext {
                             stream, model: model.clone(), deadline, cancel: cancellation,
@@ -221,6 +228,7 @@ impl AntigravityProvider {
                         };
                     let mut events = response.events(context);
                     let mut pending_credit = None;
+                    let mut before_output = true;
                     while let Some(event) = events.next().await {
                         if let Ok(event) = &event
                             && records_account_feedback && !native_api
@@ -228,18 +236,31 @@ impl AntigravityProvider {
                         {
                             pending_credit = Some(credit);
                         }
-                        let terminal = event.as_ref().map_or(true, |event| event.canonical_facts().iter().any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_))));
-                        if terminal && let Some(credit) = pending_credit.take() {
+                        let completed = event.as_ref().ok().and_then(|event| event.canonical_facts().iter().find_map(|fact| match fact {
+                            GatewayEvent::Completed(meta) => Some(meta),
+                            _ => None,
+                        }));
+                        if (event.is_err() || completed.is_some()) && let Some(credit) = pending_credit.take() {
                             // 正文立即交付，只在终态前合并一次余额写入，不创建脱离请求的任务
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_millis(100),
                                 feedback.quota.record_credit(&selected.account, &credit, quota_started_at),
                             ).await;
+                        } else if records_account_feedback && !native_api && !counted && !search
+                            && terminal_context.is_diagnostic_required_account()
+                            && matches!(completed.and_then(|meta| meta.finish_reason()), Some(FinishReason::Stop | FinishReason::Length | FinishReason::ToolCall))
+                        {
+                            // 只有指定账号的诊断能绕过分组拒绝，普通请求成功无需额外读写
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(100),
+                                feedback.quota.record_successful_probe(&selected.account, model.as_str(), quota_started_at),
+                            ).await;
                         }
                         let event = match event {
                             Ok(event) => event,
-                            Err(error) => Err(record_failure(error).await)?,
+                            Err(error) => Err(record_failure(error, before_output).await)?,
                         };
+                        before_output = false;
                         yield event;
                     }
                 };

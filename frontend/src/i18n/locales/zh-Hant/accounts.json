@@ -408,7 +408,6 @@
       "outboundTunnel": "出站隧道",
       "boundAccounts": "已綁 {count} 個賬號",
       "testExit": "測試出口",
-      "selectToTest": "選擇出口後可測試連線",
       "disabledUsesDefault": "代理已停用，將測試部署預設出口",
       "connected": "出口連通 · {latencyMs} ms",
       "testIncomplete": "未取得測試結果，請重新測試"
@@ -696,6 +695,7 @@
       "automaticallyUseResetCard": "自動使用重置卡",
       "automaticUsageRules": "自動使用規則",
       "setTiming": "設定用卡時機",
+      "combinedTiming": "剩餘週額度 ≤ {percent}%\n或到期前 {leadMinutes} 分鐘",
       "weeklyThreshold": "剩餘週額度 ≤ {percent}%",
       "minutesInAdvance": "提前 {leadMinutes} 分鐘",
       "nextUse": "臨期用卡時間 {nextConsumeAtDisplay}",
@@ -747,6 +747,11 @@
       "attentionHelp": "該賬號當前狀態需要關注",
       "retestHelp": "重新測試連接以獲取最新狀態",
       "rateLimitedHelp": "上游暫時限制了請求頻率，系統正在冷卻該賬號",
+      "groupQuotaLimited": "模型額度受限",
+      "groupLimitScope": "上游額度不足，以下模型組暫停調度，其他組仍可用",
+      "allGroupsExhausted": "當前所有模型組的額度均已耗盡",
+      "limitedGroups": "受限模型組 · 預計恢復",
+      "groupLimitRecovery": "可刷新額度，或在「更多操作」中測試受限模型",
       "limitedModels": "受限模型 · 預計恢復",
       "modelLimitScope": "僅下列模型受限，其他模型仍可排程",
       "modelCooldownRemaining": "剩餘 {seconds} 秒",
@@ -770,7 +775,6 @@
       "platformType": "平臺",
       "proxy": "代理",
       "accountGrouping": "分組",
-      "usageSort": "依保留期間的累計 Token 排序",
       "lastUsed": "最後使用",
       "tokenExpires": "令牌過期",
       "quotaExhausted": "配額耗盡",
@@ -827,6 +831,27 @@
       "morePlans": "查看其餘 {count} 種套餐",
       "nodeQuota": "節點額度",
       "quota": "上游額度"
+    },
+    "devices": {
+      "title": "登錄設備",
+      "description": "受信任設備可接收登錄批准請求等安全通知",
+      "loading": "正在查詢登錄設備",
+      "queryFailed": "查詢失敗",
+      "empty": "暫無設備",
+      "unknown": "未知設備",
+      "current": "當前設備",
+      "credentialSession": "CPR 會話",
+      "trusted": "受信任",
+      "signedIn": "登錄於 {time}",
+      "checked": "查詢於 {time}",
+      "signOut": "登出",
+      "signOutAll": "登出全部設備",
+      "currentProtected": "不可單獨登出",
+      "confirmAll": "當前設備和其他設備都需重新登錄",
+      "allRequested": "已提交全部設備登出請求，最多需要 30 分鐘生效",
+      "completed": "已確認登出 {count} 臺設備",
+      "requestUnconfirmed": "{message}\n無法確認登出結果，請刷新列表核對後再操作",
+      "confirmAllTitle": "登出全部設備？"
     }
   }
 }

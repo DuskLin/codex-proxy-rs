@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod client;
 pub(crate) mod connection;
 mod correlation;
+mod edits;
 pub(crate) use correlation::{replace_body_fragment, scope_file_thread, scope_mcp_metadata};
 pub mod diagnostics;
 pub mod endpoints;
@@ -48,7 +49,6 @@ pub use self::{
     headers::build_codex_model_headers,
     profile_avatar::{
         CodexProfileAvatar, CodexProfileAvatarFetchError, CodexProfileAvatarStreamError,
-        fetch_profile_avatar,
     },
     profile_statistics::{
         CodexProfileActivityInsights, CodexProfileDailyUsage, CodexProfileInvocation,
@@ -67,4 +67,5 @@ pub use self::{
     },
 };
 
+pub(crate) mod devices;
 pub mod privacy;

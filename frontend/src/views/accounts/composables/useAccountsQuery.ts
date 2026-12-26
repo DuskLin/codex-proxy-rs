@@ -1,19 +1,20 @@
-import type { TableSort } from '@codex-proxy/ui'
+import type { TableColumn } from '@codex-proxy/ui'
+import type { Ref } from 'vue'
 import type { Account } from '@/api'
 
 import { useDocumentVisibility, useIntervalFn } from '@vueuse/core'
 import { computed, onMounted, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
+import { quotaWindowTokens } from '@/components/account-usage-window/presenter'
 import { usePagedQuery } from '@/composables/usePagedQuery'
-import { useTableSort } from '@/composables/useTableSort'
-import { accountColumns } from '../constants'
+import { useTableSortState } from '@/composables/useTableSort'
 
-export function useAccountsQuery() {
+export function useAccountsQuery(visibleColumns: Ref<TableColumn<Account>[]>) {
   const searchQuery = shallowRef('')
   const providerQuery = shallowRef('')
   const statusQuery = shallowRef('')
   const groupQuery = shallowRef('')
-  const sort = useTableSort(accountColumns, 'accounts')
+  const sortState = useTableSortState(visibleColumns, 'accounts')
   const accountSummary = shallowRef({
     total: 0,
     normal: 0,
@@ -25,6 +26,7 @@ export function useAccountsQuery() {
   })
 
   const query = usePagedQuery({
+    tableId: 'accounts',
     initialPageSize: 20,
     load: ({ page, pageSize }, options) =>
       getAccounts({
@@ -34,8 +36,8 @@ export function useAccountsQuery() {
         provider: providerQuery.value || undefined,
         status: statusQuery.value || undefined,
         groupId: groupQuery.value || undefined,
-        sortBy: sort.value?.key,
-        sortDirection: sort.value?.direction,
+        sortBy: Object.keys(sortState.value).join(',') || undefined,
+        sortDirection: Object.values(sortState.value).join(',') || undefined,
       }, options),
     onSuccess: (result) => {
       accountSummary.value = result.summary
@@ -48,9 +50,12 @@ export function useAccountsQuery() {
     total: query.total.value,
   }))
 
-  watch(() => Math.min(...query.items.value.flatMap(account =>
-    (account.quota.modelRateLimits ?? []).map(limit => Date.parse(limit.until)),
-  )), (until, _previous, onCleanup) => {
+  watch(() => Math.min(...query.items.value.flatMap(({ quota }) => [
+    ...(quota.modelRateLimits ?? []).map(limit => Date.parse(limit.until)),
+    ...quota.windows.map(window => window.groupDeniedUntil
+      ? Date.parse(window.groupDeniedUntil)
+      : Infinity),
+  ])), (until, _previous, onCleanup) => {
     const delay = until - Date.now() + 100
     if (!Number.isFinite(delay) || delay > 2_147_483_647)
       return
@@ -71,7 +76,10 @@ export function useAccountsQuery() {
     lastVisibleCheck = now
     const shouldRefresh = query.items.value.some(account => account.scheduleDuty
       || account.quota.windows.some((window) => {
-        if (!window.resetAt || (!window.limitReached && (window.usedPercent ?? 0) <= 0))
+        if (!window.resetAt)
+          return false
+        // 上游使用率仍为零时，窗口内也可能已经累计本地 Token
+        if (!window.limitReached && (window.usedPercent ?? 0) <= 0 && !quotaWindowTokens(window)?.total)
           return false
         const reset = Date.parse(window.resetAt)
         return reset > since && reset <= now
@@ -88,11 +96,6 @@ export function useAccountsQuery() {
 
   function handlePageSizeChange(pageSize: number) {
     void query.execute({ page: 1, pageSize })
-  }
-
-  function handleSortChange(nextSort: TableSort | undefined) {
-    sort.value = nextSort
-    void query.reloadFromStart()
   }
 
   function refreshScheduling(accountIds: string[], enabled: boolean) {
@@ -124,7 +127,12 @@ export function useAccountsQuery() {
     onCleanup(() => clearTimeout(timer))
   })
 
-  watch([providerQuery, statusQuery, groupQuery], () => {
+  watch([
+    providerQuery,
+    statusQuery,
+    groupQuery,
+    sortState,
+  ], () => {
     void query.reloadFromStart()
   })
 
@@ -141,13 +149,12 @@ export function useAccountsQuery() {
     providerQuery,
     statusQuery,
     groupQuery,
-    sort,
+    sortState,
     accountSummary,
     accountPagination,
     refreshScheduling,
     replaceAccount,
     handlePageChange,
     handlePageSizeChange,
-    handleSortChange,
   }
 }
